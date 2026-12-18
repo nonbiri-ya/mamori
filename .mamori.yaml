@@ -22,6 +22,9 @@ components:
   - name: base
     description: 下の道具（glob・git の読み取り）
     paths: ["internal/glob/**", "internal/gitx/**"]
+  - name: testutil
+    description: 試験だけが使う道具（TypeScript のコンパイラの置き場）
+    paths: ["internal/testutil/**"]
   - name: build
     description: ビルド・版・lint の設定
     paths: ["go.mod", "go.sum", "mise.toml", ".golangci.yml"]
@@ -37,7 +40,7 @@ deps:
       - from: ["github.com/nonbiri-ya/mamori/internal/**"]
         deny: ["github.com/nonbiri-ya/mamori/internal/cli"]
         reason: 層は下向き（検査はコマンドを知らない）
-      - from: ["github.com/nonbiri-ya/mamori/internal/glob", "github.com/nonbiri-ya/mamori/internal/gitx"]
+      - from: ["github.com/nonbiri-ya/mamori/internal/glob", "github.com/nonbiri-ya/mamori/internal/gitx", "github.com/nonbiri-ya/mamori/internal/testutil"]
         deny: ["github.com/nonbiri-ya/mamori/internal/**"]
         reason: 下の道具はほかの部品を使わない
 guards:
@@ -52,4 +55,16 @@ guards:
   - name: TestPins
     package: github.com/nonbiri-ya/mamori/internal/check
     reason: 固定したファイルの書き換え・消しを落とし、表の上書きで黙らせない
+    component: check
+  - name: TestE2EScope
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: 検査の範囲を変える設定（tests・dir）と当たらない決まりを黙って通さない
+    component: cli
+  - name: TestE2ETSWithoutCompiler
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: TS のコンパイラが無いときに TS の決まりを黙って通さない
+    component: cli
+  - name: TestParseTSFilesWithoutCompiler
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: TS のコンパイラが無いときに読めないものを止める
     component: check

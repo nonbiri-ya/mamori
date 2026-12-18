@@ -36,7 +36,7 @@ func TestValidate(t *testing.T) {
 			t.Errorf("Validate(%q) = %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"", "a/**.go", "a/[b"} {
+	for _, bad := range []string{"", "a/**.go", "a/[b", "a/", "a//b", "./a/**", "/a/**", "a/../b", "web/ui/"} {
 		if err := Validate(bad); err == nil {
 			t.Errorf("Validate(%q) = nil, want error", bad)
 		}

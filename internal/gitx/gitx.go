@@ -15,8 +15,7 @@ import (
 // ListFiles は、root の下の、git が追っているファイルと、無視されていない新しいファイルを返す（/ 区切りの相対パス）。
 // git のリポジトリでなければ、.git を除いてディレクトリを歩く。
 func ListFiles(root string) ([]string, error) {
-	cmd := exec.Command("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate")
-	cmd.Dir = root
+	cmd := command(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -72,20 +71,32 @@ func Show(root, ref, relPath string) (content []byte, found bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	spec := ref + ":" + strings.TrimSpace(string(prefix)) + relPath
-	if _, err := run(root, "cat-file", "-e", spec); err != nil {
+	full := strings.TrimSpace(string(prefix)) + relPath
+	// 無いことと読めないことを分ける（cat-file -e はどちらも失敗になる）。ls-tree は、無ければ空で成功する
+	listed, err := run(root, "ls-tree", "-z", "--full-tree", "--name-only", ref, "--", full)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(bytes.TrimRight(listed, "\x00")) == 0 {
 		return nil, false, nil
 	}
-	out, err := run(root, "show", spec)
+	out, err := run(root, "show", ref+":"+full)
 	if err != nil {
 		return nil, false, err
 	}
 	return out, true, nil
 }
 
-func run(dir string, args ...string) ([]byte, error) {
+// command は git を流す形を作る。誤りの文を読むので、表示の言葉を英語に決める。
+func command(dir string, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANGUAGE=C")
+	return cmd
+}
+
+func run(dir string, args ...string) ([]byte, error) {
+	cmd := command(dir, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

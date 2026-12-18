@@ -175,6 +175,11 @@ func Parse(b []byte) (*Config, error) {
 		}
 		return nil, &Error{Msgs: []string{err.Error()}}
 	}
+	// 2 つ目の文書（---）は読まないので、黙って捨てずに誤りにする
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, &Error{Msgs: []string{"設定は 1 つの文書だけにする（--- で区切った 2 つ目がある）"}}
+	}
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
@@ -245,6 +250,9 @@ func (c *Config) validate() error {
 	}
 	if c.Pins.File != "" {
 		relPath("pins.file", c.Pins.File)
+		if p := path.Clean(c.Pins.File); p == ".git" || strings.HasPrefix(p, ".git/") {
+			add("pins.file: .git の下には置かない")
+		}
 	}
 
 	gseen := map[string]bool{}

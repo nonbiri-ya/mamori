@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nonbiri-ya/mamori/internal/testutil"
 )
 
 const e2eConfig = `version: 1
@@ -30,7 +32,7 @@ components:
     paths: ["docs/**"]
 owners:
   generated: ["**/*.gen.go"]
-  exclude: ["README.md"]
+  exclude: ["README.md", ".gitignore"]
 deps:
   go:
     dir: app
@@ -42,11 +44,6 @@ deps:
       - from: ["ex.com/app/engine/**"]
         deny: ["ex.com/app/store/**"]
         reason: 層は下向き
-  ts:
-    rules:
-      - from: ["web/domain/**"]
-        deny: ["react", "web/ui/**"]
-        reason: 決まりの層は画面を知らない
 guards:
   - name: TestClosedYear
     package: ex.com/app/engine
@@ -57,7 +54,21 @@ guards:
     component: engine
 `
 
+// e2eTSSection は TS の決まり。TypeScript のコンパイラが要るので、TS の試験だけで足す。
+const e2eTSSection = `  ts:
+    rules:
+      - from: ["web/domain/**"]
+        deny: ["react", "web/ui/**"]
+        reason: 決まりの層は画面を知らない
+`
+
+// withTS は設定に TS の決まりを足す。
+func withTS(cfg string) string {
+	return strings.Replace(cfg, "guards:\n", e2eTSSection+"guards:\n", 1)
+}
+
 var e2eFiles = map[string]string{
+	".gitignore":     "node_modules/\n",
 	".mamori.yaml":   e2eConfig,
 	"README.md":      "テスト用の合成のリポジトリ\n",
 	"docs/design.md": "# 設計\n## エンジン\n",
@@ -197,12 +208,26 @@ func TestE2E(t *testing.T) {
 		{"エンジンが保存の層を通して間接に database/sql を使う", func() {
 			r.write("app/engine/io.go", "package engine\n\nimport _ \"ex.com/app/store\"\n")
 		}, []string{"ex.com/app/store を import", "理由: 層は下向き", "database/sql を間接に使っている"}},
-		{"決まりの層が画面を相対の import で使う", func() {
-			r.write("web/domain/view.ts", "// import x from 'react'\nimport { B } from \"../ui/button\";\n")
-		}, []string{"web/domain/view.ts:2", "../ui/button を import", "理由: 決まりの層は画面を知らない"}},
-		{"読めないパッケージは黙って通さない", func() {
+		{"読めない Go のファイルは黙って通さない", func() {
 			r.write("app/engine/broken.go", "package engine\n\nimport (\n")
-		}, []string{"[落ちる] deps", "パッケージを読めない"}},
+		}, []string{"[落ちる] deps", "Go のファイルを読めない"}},
+		// ビルドの条件（タグ・OS・cgo）で外れるファイルも読む。機械と環境で結果を変えない
+		{"ビルドのタグの付いたファイル", func() {
+			r.write("app/engine/io_prod.go", "//go:build prod\n\npackage engine\n\nimport _ \"database/sql\"\n")
+		}, []string{"app/engine/io_prod.go", "database/sql を import"}},
+		{"ほかの OS のファイル", func() {
+			r.write("app/engine/io_windows.go", "package engine\n\nimport _ \"net/http\"\n")
+		}, []string{"app/engine/io_windows.go", "net/http を import"}},
+		{"cgo のファイル", func() {
+			r.write("app/engine/io_cgo.go", "package engine\n\n// #include <stdlib.h>\nimport \"C\"\nimport _ \"database/sql\"\n")
+		}, []string{"app/engine/io_cgo.go", "database/sql を import"}},
+		{"全部のファイルにタグの付いたパッケージ", func() {
+			r.write("app/engine/sub/sub.go", "//go:build never\n\npackage sub\n\nimport _ \"database/sql\"\n")
+		}, []string{"app/engine/sub/sub.go", "ex.com/app/engine/sub が database/sql を import"}},
+		{"タグの付いたファイルを通した間接の依存", func() {
+			r.write("app/engine/io.go", "package engine\n\nimport _ \"ex.com/app/engine/sub\"\n")
+			r.write("app/engine/sub/sub.go", "//go:build never\n\npackage sub\n\nimport _ \"net/http\"\n")
+		}, []string{"ex.com/app/engine が net/http を間接に使っている"}},
 		{"固定した SQL の書き換え", func() {
 			r.write("db/001.sql", "create table entries (id integer primary key, memo text);\n")
 		}, []string{"[落ちる] pins", "db/001.sql: 固定したファイルが書き換わった"}},
@@ -214,6 +239,10 @@ func TestE2E(t *testing.T) {
 		{"守りの試験に skip", func() {
 			r.write("app/engine/engine_test.go", strings.Replace(e2eFiles["app/engine/engine_test.go"], "func TestClosedYear(t *testing.T) {}", "func TestClosedYear(t *testing.T) { t.Skip(\"後で\") }", 1))
 		}, []string{"[落ちる] guards", "TestClosedYear: skip された"}},
+		{"守りの試験のサブテストだけ skip", func() {
+			r.write("app/engine/engine_test.go", strings.Replace(e2eFiles["app/engine/engine_test.go"], "func TestClosedYear(t *testing.T) {}",
+				"func TestClosedYear(t *testing.T) {\n\tt.Run(\"締めた年度\", func(t *testing.T) { t.Skip(\"後で\") })\n\tt.Run(\"開いた年度\", func(t *testing.T) {})\n}", 1))
+		}, []string{"TestClosedYear: サブテストが skip された"}},
 		{"守りの試験の名前を変える", func() {
 			r.write("app/engine/engine_test.go", strings.Replace(e2eFiles["app/engine/engine_test.go"], "TestBalance", "TestBalanceRenamed", 1))
 		}, []string{"TestBalance: 流れていない", "理由: 貸借が合う"}},
@@ -280,6 +309,16 @@ func TestE2E(t *testing.T) {
 
 	t.Run("使い方の誤りは 2", func(t *testing.T) {
 		r.t = t
+		if out := r.expect(0, nil, "check", "-h"); !strings.Contains(out, "使い方") {
+			t.Errorf("-h が使い方を出さない: %q", out)
+		}
+		if _, _, errOut := r.run("check", "--only", "nope"); strings.Contains(errOut, "検査ができない") {
+			t.Errorf("使い方の誤りに「検査ができない」が付く: %q", errOut)
+		}
+		var er errorReport
+		if err := json.Unmarshal([]byte(r.expect(2, nil, "contract", "--json")), &er); err != nil || er.OK || er.Exit != 2 || er.Error == "" {
+			t.Errorf("--json の誤り: %+v %v", er, err)
+		}
 		r.expect(2, []string{"--only"}, "check", "--only", "nope")
 		r.expect(2, []string{"--base"}, "diff")
 		r.expect(2, []string{"1 つ"}, "contract")
@@ -312,6 +351,13 @@ func TestE2E(t *testing.T) {
 		var got struct {
 			Changes []struct{ Table, Kind, Key string }
 		}
+		var gotJSON struct {
+			Loosening int
+			Changes   []struct{ Table, Kind, Key string }
+		}
+		if err := json.Unmarshal([]byte(r.expect(0, nil, "diff", "--base", "HEAD", "--json")), &gotJSON); err != nil || len(gotJSON.Changes) != 3 || gotJSON.Loosening != 2 {
+			t.Fatalf("%+v %v", gotJSON, err)
+		}
 		if err := json.Unmarshal([]byte(r.expect(0, nil, "diff", "--base", "HEAD", "--json")), &got); err != nil || len(got.Changes) != 3 {
 			t.Fatalf("%+v %v", got, err)
 		}
@@ -332,7 +378,6 @@ func TestE2E(t *testing.T) {
 		}, "contract", "app/engine/engine.go")
 		r.expect(0, []string{"これを使ってはいけない所: ex.com/app/engine/** — 層は下向き"}, "contract", "app/store/store.go")
 		r.expect(0, []string{"固定したファイル"}, "contract", "db/001.sql")
-		r.expect(0, []string{"これを使ってはいけない所: web/domain/**"}, "contract", "web/ui/button.tsx")
 		r.expect(0, []string{"部品: なし（持ち主の検査の対象外）"}, "contract", "README.md")
 		var c struct {
 			Components []string
@@ -343,4 +388,111 @@ func TestE2E(t *testing.T) {
 			t.Fatalf("%+v %v", c, err)
 		}
 	})
+}
+
+// commitConfig は設定を書き換えてコミットする（diff --base の基点を作る）。
+func (r *repo) commitConfig(cfg, msg string) {
+	r.t.Helper()
+	r.write(".mamori.yaml", cfg)
+	r.git("add", "-A")
+	r.git("commit", "-q", "-m", msg)
+}
+
+// 検査の範囲を変える設定（tests・dir）と、当たらない決まり
+func TestE2EScope(t *testing.T) {
+	r := newRepo(t)
+	testsCfg := strings.Replace(e2eConfig, "    dir: app\n", "    dir: app\n    tests: true\n", 1)
+	r.commitConfig(testsCfg, "試験のファイルも見る")
+
+	t.Run("tests: true なら試験のファイルの import と、その先の間接も見る", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("app/engine/store_test.go", "package engine\n\nimport _ \"ex.com/app/store\"\n")
+		r.expect(1, []string{"app/engine/store_test.go", "ex.com/app/store を import", "database/sql を間接に使っている"}, "check", "--only", "deps")
+	})
+
+	t.Run("tests を外すと diff --base に出る", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write(".mamori.yaml", e2eConfig)
+		r.expect(0, []string{"守りを緩めうる変更が 1 件", "| 検査の範囲の設定 | 変えた | `deps.go.tests` | true | false |"}, "diff", "--base", "HEAD")
+	})
+
+	t.Run("dir を Go のパッケージの無い所へ変えると落ち、diff --base に出る", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("tools/go.mod", "module ex.com/tools\n\ngo 1.22\n")
+		r.write(".mamori.yaml", strings.Replace(strings.Replace(testsCfg, "dir: app", "dir: tools", 1),
+			"paths: [\"docs/**\"]", "paths: [\"docs/**\", \"tools/**\"]", 1))
+		r.expect(1, []string{"[落ちる] deps", "Go のパッケージが 0"}, "check", "--only", "deps")
+		r.expect(0, []string{"| 検査の範囲の設定 | 変えた | `deps.go.dir` | app | tools |"}, "diff", "--base", "HEAD")
+	})
+
+	t.Run("from がどれにも当たらない決まりは設定の誤り", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write(".mamori.yaml", strings.Replace(e2eConfig, `from: ["ex.com/app/engine/**"]`, `from: ["ex.com/app/enigne/**"]`, 1))
+		r.expect(2, []string{"設定の誤り", "deps.go.rules[0]", "当たらない"}, "check", "--only", "deps")
+	})
+
+	t.Run("どのパスにも当たらない形の glob は設定の誤り", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write(".mamori.yaml", strings.Replace(e2eConfig, `deny: ["ex.com/app/store/**"]`, `deny: ["ex.com/app/store/"]`, 1))
+		r.expect(2, []string{"設定の誤り", "空の階層"}, "check")
+	})
+}
+
+// TS の決まり。対象のリポジトリの TypeScript のコンパイラで読む
+func TestE2ETS(t *testing.T) {
+	tsDir := testutil.TypeScriptDir(t)
+	r := newRepo(t)
+	testutil.LinkTypeScript(t, r.root, tsDir)
+	r.commitConfig(withTS(e2eConfig), "TS の決まり")
+	r.expect(0, []string{"TS のファイル 2（決まり 1）", "結果: 通る"}, "check", "--only", "deps,owners")
+
+	cases := []struct{ name, src, want string }{
+		{"相対の import", "// import x from 'react'\nimport { B } from \"../ui/button\";\n", "web/domain/view.ts:2"},
+		{"正規表現のあと", "const trim = (s: string) => s.replace(/^\\/*/, \"\");\nimport { B } from \"../ui/button\";\n", "web/domain/view.ts:2"},
+		{"日本語の名前", "import { 税率 } from \"../ui/button\";\n", "web/domain/view.ts:1"},
+		{"テンプレートの動的な import", "const m = import(`../ui/button`);\n", "web/domain/view.ts:1"},
+		{"空白なし", "import{B}from\"../ui/button\";\n", "web/domain/view.ts:1"},
+		{"拡張子付き", "import { B } from \"../ui/button.js\";\n", "web/domain/view.ts:1"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r.t = t
+			defer r.reset()
+			r.write("web/domain/view.ts", c.src)
+			r.expect(1, []string{c.want, "を import している", "理由: 決まりの層は画面を知らない"}, "check", "--only", "deps")
+		})
+	}
+
+	t.Run("式で組み立てた指定は読めないので 2", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("web/domain/view.ts", "const p = '../ui/button';\nconst m = import(p);\n")
+		r.expect(2, []string{"TS の import を読めない", "web/domain/view.ts:2"}, "check", "--only", "deps")
+	})
+
+	t.Run("ファイルの決まり", func(t *testing.T) {
+		r.t = t
+		r.expect(0, []string{"これを使ってはいけない所: web/domain/**"}, "contract", "web/ui/button.tsx")
+	})
+
+	t.Run("コンパイラが無ければ 2（黙って通さない）", func(t *testing.T) {
+		r.t = t
+		if err := os.Remove(filepath.Join(r.root, "node_modules", "typescript")); err != nil {
+			t.Fatal(err)
+		}
+		r.expect(2, []string{"node_modules/typescript が無い"}, "check", "--only", "deps")
+	})
+}
+
+// コンパイラを用意しない機械でも、TS の決まりがあれば止まることを確かめる
+func TestE2ETSWithoutCompiler(t *testing.T) {
+	r := newRepo(t)
+	r.commitConfig(withTS(e2eConfig), "TS の決まり")
+	r.expect(2, []string{"TS の import を読めない", "node_modules/typescript が無い"}, "check")
+	r.expect(0, nil, "check", "--only", "pins,owners")
 }

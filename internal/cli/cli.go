@@ -77,16 +77,34 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(stdout, usage)
 			return ExitOK
 		}
-		prefix := "mamori: 検査ができない: "
-		if config.IsConfigError(err) {
-			prefix = "mamori: "
+		var ue usageError
+		var te *check.TSInputError
+		msg := err.Error()
+		if !config.IsConfigError(err) && !errors.As(err, &ue) && !errors.As(err, &te) {
+			msg = "検査ができない: " + msg
 		}
-		fmt.Fprintln(stderr, prefix+err.Error())
+		e.reportError(args[1:], ExitError, msg)
 		return ExitError
 	}
 	return code
+}
+
+// errorReport は、--json のときに、終了の番号 2 などの誤りを標準出力へ出す形。
+type errorReport struct {
+	OK    bool   `json:"ok"`
+	Exit  int    `json:"exit"`
+	Error string `json:"error"`
+}
+
+// reportError は誤りを標準エラーに出し、--json なら標準出力にも JSON で出す。
+func (e *env) reportError(args []string, code int, msg string) {
+	fmt.Fprintln(e.stderr, "mamori: "+msg)
+	if slices.Contains(args, "--json") || slices.Contains(args, "-json") {
+		_ = e.writeJSON(errorReport{OK: false, Exit: code, Error: msg})
+	}
 }
 
 // usageError は使い方の誤り。
@@ -289,10 +307,14 @@ func (e *env) pin(args []string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	results, err := check.AddPins(root, cwd, cfg, pos)
+	files, err := gitx.ListFiles(root)
+	if err != nil {
+		return 0, err
+	}
+	results, err := check.AddPins(root, cwd, cfg, pos, files)
 	var conflict *check.PinConflictError
 	if errors.As(err, &conflict) {
-		fmt.Fprintln(e.stderr, "mamori: "+conflict.Error())
+		e.reportError(args, ExitFail, conflict.Error())
 		return ExitFail, nil
 	}
 	if err != nil {
@@ -303,7 +325,7 @@ func (e *env) pin(args []string) (int, error) {
 	}
 	for _, r := range results {
 		label := "足した"
-		if r.Status == "unchanged" {
+		if r.Status == check.PinUnchanged {
 			label = "表にある（同じ中身）"
 		}
 		fmt.Fprintf(e.stdout, "%s: %s（%s…）\n", label, r.Path, r.SHA256[:12])
@@ -338,7 +360,7 @@ func (e *env) diff(args []string) (int, error) {
 	}
 	changes := diff.Compare(baseSide, head)
 	if *asJSON {
-		return ExitOK, e.writeJSON(map[string]any{"base": *base, "changes": nonNil(changes)})
+		return ExitOK, e.writeJSON(map[string]any{"base": *base, "loosening": diff.Loosening(changes), "changes": nonNil(changes)})
 	}
 	fmt.Fprint(e.stdout, diff.Markdown(*base, changes))
 	return ExitOK, nil

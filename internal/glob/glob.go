@@ -13,7 +13,17 @@ func Validate(pattern string) error {
 	if pattern == "" {
 		return fmt.Errorf("空のパターン")
 	}
+	if strings.HasPrefix(pattern, "/") {
+		return fmt.Errorf("%q: 先頭に / を付けない（リポジトリの根からの相対で書く）", pattern)
+	}
 	for _, seg := range strings.Split(pattern, "/") {
+		// どのパスにも当たらない形は、決まりが黙って効かなくなるので誤りにする
+		if seg == "" {
+			return fmt.Errorf("%q: 空の階層がある（末尾の / や // は書かない。ディレクトリの下は dir/** と書く）", pattern)
+		}
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("%q: . や .. の階層は書かない", pattern)
+		}
 		if seg == "**" {
 			continue
 		}

@@ -11,9 +11,34 @@ import (
 	"github.com/nonbiri-ya/mamori/internal/config"
 )
 
+// 表の名前。
+const (
+	TablePins            = "pins"
+	TableGuards          = "guards"
+	TableDepsGo          = "deps.go"
+	TableDepsTS          = "deps.ts"
+	TableComponents      = "components"
+	TableOwnersGenerated = "owners.generated"
+	TableOwnersExclude   = "owners.exclude"
+	// TableSettings は検査の範囲を変える設定（deps.go の有無・dir・tests、deps.ts の有無、pins.file）。
+	TableSettings = "settings"
+)
+
+// tables は表を出す順と日本語の名前。
+var tables = []struct{ name, title string }{
+	{TablePins, "固定したファイル"},
+	{TableGuards, "守りの試験"},
+	{TableDepsGo, "依存の決まり（Go）"},
+	{TableDepsTS, "依存の決まり（TS）"},
+	{TableSettings, "検査の範囲の設定"},
+	{TableComponents, "持ち主の表（部品）"},
+	{TableOwnersGenerated, "持ち主の対象外（生成物）"},
+	{TableOwnersExclude, "持ち主の対象外（除外）"},
+}
+
 // Change は表の 1 つの変化。
 type Change struct {
-	// Table は pins・guards・deps.go・deps.ts・components・owners.generated・owners.exclude。
+	// Table は Table… の定数。
 	Table string `json:"table"`
 	// Kind は added・removed・changed。
 	Kind   string `json:"kind"`
@@ -54,19 +79,23 @@ func Compare(base, head Side) []Change {
 			}
 		}
 	}
-	cmp("pins", pinsMap(base.Pins), pinsMap(head.Pins))
-	cmp("guards", guardsMap(base.Config), guardsMap(head.Config))
-	cmp("deps.go", depsMap(base.Config, true), depsMap(head.Config, true))
-	cmp("deps.ts", depsMap(base.Config, false), depsMap(head.Config, false))
-	cmp("components", componentsMap(base.Config), componentsMap(head.Config))
-	cmp("owners.generated", setMap(base.Config.Owners.Generated), setMap(head.Config.Owners.Generated))
-	cmp("owners.exclude", setMap(base.Config.Owners.Exclude), setMap(head.Config.Owners.Exclude))
+	cmp(TablePins, pinsMap(base.Pins), pinsMap(head.Pins))
+	cmp(TableGuards, guardsMap(base.Config), guardsMap(head.Config))
+	cmp(TableDepsGo, depsMap(base.Config, true), depsMap(head.Config, true))
+	cmp(TableDepsTS, depsMap(base.Config, false), depsMap(head.Config, false))
+	cmp(TableSettings, settingsMap(base.Config), settingsMap(head.Config))
+	cmp(TableComponents, componentsMap(base.Config), componentsMap(head.Config))
+	cmp(TableOwnersGenerated, setMap(base.Config.Owners.Generated), setMap(head.Config.Owners.Generated))
+	cmp(TableOwnersExclude, setMap(base.Config.Owners.Exclude), setMap(head.Config.Owners.Exclude))
 	order := map[string]int{Removed: 0, Changed: 1, Added: 2}
-	tables := map[string]int{"pins": 0, "guards": 1, "deps.go": 2, "deps.ts": 3, "components": 4, "owners.generated": 5, "owners.exclude": 6}
+	tableOrder := map[string]int{}
+	for i, t := range tables {
+		tableOrder[t.name] = i
+	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.Table != b.Table {
-			return tables[a.Table] < tables[b.Table]
+			return tableOrder[a.Table] < tableOrder[b.Table]
 		}
 		if a.Kind != b.Kind {
 			return order[a.Kind] < order[b.Kind]
@@ -116,6 +145,26 @@ func depsMap(c *config.Config, goRules bool) map[string]string {
 	return m
 }
 
+// settingsMap は検査の範囲を変える設定を、いつも同じキーで並べる（有無の変化も「変えた」で出す）。
+func settingsMap(c *config.Config) map[string]string {
+	m := map[string]string{
+		"deps.go":       "なし",
+		"deps.go.dir":   "なし",
+		"deps.go.tests": "なし",
+		"deps.ts":       "なし",
+		"pins.file":     c.PinsPath(),
+	}
+	if c.Deps.Go != nil {
+		m["deps.go"] = "あり"
+		m["deps.go.dir"] = c.GoDir()
+		m["deps.go.tests"] = fmt.Sprint(c.Deps.Go.Tests)
+	}
+	if c.Deps.TS != nil {
+		m["deps.ts"] = "あり"
+	}
+	return m
+}
+
 func componentsMap(c *config.Config) map[string]string {
 	m := map[string]string{}
 	for _, comp := range c.Components {
@@ -146,18 +195,18 @@ func orNone(s string) string {
 	return s
 }
 
-// tableTitle は表の日本語の名前。
-var tableTitle = map[string]string{
-	"pins":             "固定したファイル",
-	"guards":           "守りの試験",
-	"deps.go":          "依存の決まり（Go）",
-	"deps.ts":          "依存の決まり（TS）",
-	"components":       "持ち主の表（部品）",
-	"owners.generated": "持ち主の対象外（生成物）",
-	"owners.exclude":   "持ち主の対象外（除外）",
-}
-
 var kindTitle = map[string]string{Added: "足した", Removed: "消した", Changed: "変えた"}
+
+// Loosening は守りを緩めうる変更（消した・変えた・持ち主の対象外を足した）の数を返す。
+func Loosening(changes []Change) int {
+	n := 0
+	for _, c := range changes {
+		if c.Kind != Added || c.Table == TableOwnersGenerated || c.Table == TableOwnersExclude {
+			n++
+		}
+	}
+	return n
+}
 
 // Markdown は PR の文に貼る形にする。
 func Markdown(base string, changes []Change) string {
@@ -167,24 +216,27 @@ func Markdown(base string, changes []Change) string {
 		b.WriteString("変更なし\n")
 		return b.String()
 	}
-	loosened := 0
-	for _, c := range changes {
-		if c.Kind != Added || c.Table == "owners.generated" || c.Table == "owners.exclude" {
-			loosened++
-		}
-	}
-	if loosened > 0 {
+	if loosened := Loosening(changes); loosened > 0 {
 		fmt.Fprintf(&b, "**守りを緩めうる変更が %d 件ある（消した・変えた・対象外を足した）。理由を PR の文に書く**\n\n", loosened)
 	}
 	b.WriteString("| 表 | 変化 | 対象 | 前 | 後 |\n|---|---|---|---|---|\n")
 	for _, c := range changes {
-		fmt.Fprintf(&b, "| %s | %s | `%s` | %s | %s |\n", tableTitle[c.Table], kindTitle[c.Kind], cell(c.Key), cell(short(c.Table, c.Before)), cell(short(c.Table, c.After)))
+		fmt.Fprintf(&b, "| %s | %s | `%s` | %s | %s |\n", tableTitle(c.Table), kindTitle[c.Kind], cell(c.Key), cell(short(c.Table, c.Before)), cell(short(c.Table, c.After)))
 	}
 	return b.String()
 }
 
+func tableTitle(name string) string {
+	for _, t := range tables {
+		if t.name == name {
+			return t.title
+		}
+	}
+	return name
+}
+
 func short(table, v string) string {
-	if table == "pins" && len(v) > 12 {
+	if table == TablePins && len(v) > 12 {
 		return v[:12] + "…"
 	}
 	return v

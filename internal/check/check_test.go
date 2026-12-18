@@ -1,6 +1,7 @@
 package check
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -65,12 +66,14 @@ func TestPins(t *testing.T) {
 	cfg := mustConfig(t, "version: 1\n")
 	write(t, root, "db/001.sql", "create table a (id int);\n")
 	write(t, root, "db/002.sql", "create table b (id int);\n")
-	res, err := AddPins(root, root, cfg, []string{"db"})
-	if err != nil || len(res) != 2 || res[0].Status != "added" {
+	write(t, root, "db/ignored.sql", "-- git が無視する\n")
+	repoFiles := []string{"db/001.sql", "db/002.sql"}
+	res, err := AddPins(root, root, cfg, []string{"db"}, repoFiles)
+	if err != nil || len(res) != 2 || res[0].Status != PinAdded {
 		t.Fatalf("AddPins = %+v, %v", res, err)
 	}
 	// 同じ中身なら何度足しても変わらない
-	if res, err = AddPins(root, filepath.Join(root, "db"), cfg, []string{"001.sql"}); err != nil || res[0].Status != "unchanged" {
+	if res, err = AddPins(root, filepath.Join(root, "db"), cfg, []string{"001.sql"}, repoFiles); err != nil || res[0].Status != PinUnchanged {
 		t.Fatalf("2 回目の AddPins = %+v, %v", res, err)
 	}
 	if r, err := CheckPins(root, cfg); err != nil || r.Status != StatusOK {
@@ -88,12 +91,97 @@ func TestPins(t *testing.T) {
 		t.Errorf("%+v", r.Findings)
 	}
 	// 書き換えたファイルを表の上書きで黙らせることはできない
-	if _, err := AddPins(root, root, cfg, []string{"db/001.sql"}); err == nil || !strings.Contains(err.Error(), "書き換えは認めない") {
+	var conflict *PinConflictError
+	if _, err := AddPins(root, root, cfg, []string{"db/001.sql"}, repoFiles); !errors.As(err, &conflict) {
 		t.Errorf("書き換えた後の AddPins = %v", err)
 	}
-	if _, err := AddPins(root, root, cfg, []string{"../x"}); err == nil {
+	if _, err := AddPins(root, root, cfg, []string{"../x"}, repoFiles); err == nil {
 		t.Error("リポジトリの外を固定できた")
 	}
+}
+
+func TestPinsEdges(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	cfg := mustConfig(t, "version: 1\n")
+	write(t, root, config.FileName, "version: 1\n")
+	write(t, root, "db/001.sql", "a\n")
+	write(t, outside, "s.txt", "外\n")
+	if err := os.Symlink(outside, filepath.Join(root, "db", "link")); err != nil {
+		t.Fatal(err)
+	}
+	repoFiles := []string{config.FileName, "db/001.sql", "db/link"}
+
+	t.Run("pin . は設定・表・git が無視するファイルを足さない", func(t *testing.T) {
+		write(t, root, "node_modules/x/index.js", "x\n")
+		res, err := AddPins(root, root, cfg, []string{"."}, []string{config.FileName, "db/001.sql"})
+		if err != nil || len(res) != 1 || res[0].Path != "db/001.sql" {
+			t.Fatalf("%+v %v", res, err)
+		}
+		if _, err := AddPins(root, root, cfg, []string{config.FileName}, repoFiles); err == nil {
+			t.Error("設定ファイルを固定できた")
+		}
+		if r, err := CheckPins(root, cfg); err != nil || r.Status != StatusOK {
+			t.Fatalf("pin . のあとの check = %+v %v", r, err)
+		}
+	})
+	t.Run("リンクの先のリポジトリの外のファイルは足さない", func(t *testing.T) {
+		if _, err := AddPins(root, root, cfg, []string{"db/link/s.txt"}, repoFiles); err == nil || !strings.Contains(err.Error(), "外") {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("表のリポジトリの外のパスは設定の誤り", func(t *testing.T) {
+		sum := strings.Repeat("0", 64)
+		for _, p := range []string{"../out.txt", "/etc/hosts", "a/../b", ".git/config", `a\b`} {
+			if _, err := ParsePins([]byte(sum + "  " + p + "\n")); !config.IsConfigError(err) {
+				t.Errorf("%s: %v", p, err)
+			}
+		}
+	})
+	t.Run("表がリンクなら書かない", func(t *testing.T) {
+		pinsFile := filepath.Join(root, ".mamori", "pins.txt")
+		target := filepath.Join(outside, "pins.txt")
+		write(t, outside, "pins.txt", "")
+		saved, _ := os.ReadFile(pinsFile)
+		if err := os.Remove(pinsFile); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, pinsFile); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := AddPins(root, root, cfg, []string{"db/001.sql"}, repoFiles); err == nil {
+			t.Error("リンクの表に書いた")
+		}
+		if b, _ := os.ReadFile(target); len(b) != 0 {
+			t.Errorf("外のファイルが書き換わった: %q", b)
+		}
+		if err := os.Remove(pinsFile); err != nil {
+			t.Fatal(err)
+		}
+		write(t, root, ".mamori/pins.txt", string(saved))
+	})
+	t.Run("ディレクトリに置き換えると落ちる（1）", func(t *testing.T) {
+		if err := os.Remove(filepath.Join(root, "db/001.sql")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(root, "db/001.sql"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		r, err := CheckPins(root, cfg)
+		if err != nil || r.Status != StatusFail || !strings.Contains(r.Findings[0].Message, "普通のファイルでなくなった") {
+			t.Fatalf("%+v %v", r, err)
+		}
+		if err := os.Remove(filepath.Join(root, "db/001.sql")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("名前の大文字小文字を変えると落ちる", func(t *testing.T) {
+		write(t, root, "db/001.SQL", "a\n")
+		r, err := CheckPins(root, cfg)
+		if err != nil || r.Status != StatusFail || !strings.Contains(r.Findings[0].Message, "消えた") {
+			t.Fatalf("%+v %v", r, err)
+		}
+	})
 }
 
 func TestParsePinsErrors(t *testing.T) {
@@ -129,6 +217,10 @@ guards:
     reason: r5
   - name: TestSub/case
     reason: r6
+  - name: TestParent
+    reason: r7
+  - name: TestTwice
+    reason: r8
 `
 
 const testJSON = `{"Action":"start","Package":"ex.com/m/a"}
@@ -142,6 +234,15 @@ const testJSON = `{"Action":"start","Package":"ex.com/m/a"}
 {"Action":"pass","Package":"ex.com/m/b","Test":"TestOther"}
 {"Action":"run","Package":"ex.com/m/a","Test":"TestSub/case"}
 {"Action":"pass","Package":"ex.com/m/a","Test":"TestSub/case"}
+{"Action":"run","Package":"ex.com/m/a","Test":"TestParent"}
+{"Action":"run","Package":"ex.com/m/a","Test":"TestParent/締めた年度"}
+{"Action":"skip","Package":"ex.com/m/a","Test":"TestParent/締めた年度"}
+{"Action":"run","Package":"ex.com/m/a","Test":"TestParent/開いた年度"}
+{"Action":"pass","Package":"ex.com/m/a","Test":"TestParent/開いた年度"}
+{"Action":"pass","Package":"ex.com/m/a","Test":"TestParent"}
+{"Action":"run","Package":"ex.com/m/a","Test":"TestTwice"}
+{"Action":"pass","Package":"ex.com/m/a","Test":"TestTwice"}
+{"Action":"run","Package":"ex.com/m/a","Test":"TestTwice"}
 # command-line-arguments
 not json at all
 {"Action":"pass","Package":"ex.com/m/a"}
@@ -157,7 +258,8 @@ func TestCheckGuards(t *testing.T) {
 	for _, f := range r.Findings {
 		got[f.Subject] = f.Message
 	}
-	want := map[string]string{"TestSkip": "skip", "TestGone": "流れていない", "TestFail": "落ちた", "TestOther": "流れていない"}
+	want := map[string]string{"TestSkip": "skip", "TestGone": "流れていない", "TestFail": "落ちた", "TestOther": "流れていない",
+		"TestParent": "サブテストが skip", "TestTwice": "結果の無い実行"}
 	if r.Status != StatusFail || len(got) != len(want) {
 		t.Fatalf("%+v", r)
 	}
@@ -179,38 +281,6 @@ func TestCheckGuardsZeroEvents(t *testing.T) {
 	}
 }
 
-func TestParseTSImports(t *testing.T) {
-	src := `import React from "react";
-import type { A } from './types';
-import {
-  b,
-  c as d,
-} from "../ui/button";
-import "./side-effect.css";
-export * from './re';
-export { x } from "lib/x";
-const m = await import('./lazy');
-const fs = require("node:fs");
-// import nope from "commented";
-/* import nope2 from "block";
-   require("block2") */
-const s = "import fake from 'in-string'";
-const t = ` + "`" + `// not a comment ${1}` + "`" + `;
-import last from 'last' // tail
-`
-	var specs []string
-	for _, imp := range ParseTSImports([]byte(src)) {
-		specs = append(specs, imp.Spec)
-	}
-	want := []string{"react", "./types", "../ui/button", "./side-effect.css", "./re", "lib/x", "./lazy", "node:fs", "last"}
-	if !reflect.DeepEqual(specs, want) {
-		t.Fatalf("specs = %q\nwant   %q", specs, want)
-	}
-	if imps := ParseTSImports([]byte(src)); imps[2].Line != 6 || imps[8].Line != 17 {
-		t.Errorf("行の番号（指定の書いてある行）: %+v", imps)
-	}
-}
-
 func TestTSDenied(t *testing.T) {
 	deny := []string{"react", "web/ui/**"}
 	cases := []struct {
@@ -222,6 +292,12 @@ func TestTSDenied(t *testing.T) {
 		{"web/domain/a.ts", "../ui/button", true},
 		{"web/domain/x/a.ts", "../ui/button", false},
 		{"web/domain/a.ts", "./ui/button", false},
+		{"web/domain/a.ts", "../ui/button.js", true},
+		{"web/domain/a.ts", "../ui/button/index.js", true},
+		{"web/domain/a.ts", "../ui", true},
+		{"web/ui.ts", ".", false},
+		{"web/ui/x/a.ts", "..", true},
+		{"web/domain/a.ts", "@/ui/button", false},
 	}
 	for _, c := range cases {
 		if got := TSDenied(deny, c.file, c.spec); got != c.want {

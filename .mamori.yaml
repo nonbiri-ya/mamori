@@ -23,8 +23,8 @@ components:
     description: 下の道具（glob・git の読み取り）
     paths: ["internal/glob/**", "internal/gitx/**"]
   - name: build
-    description: ビルド・版・CI の設定
-    paths: ["go.mod", "go.sum", "mise.toml", ".golangci.yml", ".github/**"]
+    description: ビルド・版・lint の設定
+    paths: ["go.mod", "go.sum", "mise.toml", ".golangci.yml"]
 owners:
   exclude: ["README.md"]
 deps:

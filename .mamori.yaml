@@ -1,0 +1,86 @@
+# mamori 自身の守り（mamori check で自分を確かめる）
+version: 1
+components:
+  - name: cmd
+    description: 入口（終了の番号を返すだけ）
+    paths: ["cmd/**"]
+  - name: cli
+    description: コマンドと出力（人向けの日本語・JSON・終了の番号）
+    paths: ["internal/cli/**"]
+    design: ["README.md#コマンド"]
+  - name: check
+    description: 4 つの検査（deps・pins・guards・owners）
+    paths: ["internal/check/**"]
+    design: ["README.md#検査"]
+  - name: config
+    description: .mamori.yaml の読み込みと確かめ
+    paths: ["internal/config/**"]
+    design: ["README.md#設定"]
+  - name: report
+    description: 表の変更（diff）とファイルの決まり（contract）
+    paths: ["internal/diff/**", "internal/contract/**"]
+  - name: base
+    description: 下の道具（glob・git の読み取り）
+    paths: ["internal/glob/**", "internal/gitx/**"]
+  - name: testutil
+    description: 試験だけが使う道具（版を固定した TypeScript のコンパイラ）
+    paths: ["internal/testutil/**"]
+  - name: build
+    description: ビルド・版・lint の設定
+    paths: ["go.mod", "go.sum", "mise.toml", ".golangci.yml", ".gitignore"]
+owners:
+  exclude: ["README.md"]
+deps:
+  go:
+    rules:
+      - from: ["github.com/nonbiri-ya/mamori/**"]
+        deny: ["net/**", "crypto/tls"]
+        reason: mamori はネットワークを使わない（決定的な検査だけ）
+        transitive: true
+      - from: ["github.com/nonbiri-ya/mamori/internal/**"]
+        deny: ["github.com/nonbiri-ya/mamori/internal/cli"]
+        reason: 層は下向き（検査はコマンドを知らない）
+      - from: ["github.com/nonbiri-ya/mamori/internal/glob", "github.com/nonbiri-ya/mamori/internal/gitx", "github.com/nonbiri-ya/mamori/internal/testutil"]
+        deny: ["github.com/nonbiri-ya/mamori/internal/**"]
+        reason: 下の道具はほかの部品を使わない
+guards:
+  - name: TestE2E
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: 合成のリポジトリで、決まりを破る変更が全部落ちることの通しの確かめ
+    component: cli
+  - name: TestCheckGuards
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: 守りの試験の消し・skip・fail を落とす
+    component: check
+  - name: TestPins
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: 固定したファイルの書き換え・消しを落とし、表の上書きで黙らせない
+    component: check
+  - name: TestE2EScope
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: 検査の範囲を変える設定（tests・dir）と当たらない決まりを黙って通さない
+    component: cli
+  - name: TestE2ETSWithoutCompiler
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: TS のコンパイラが無いときに TS の決まりを黙って通さない
+    component: cli
+  - name: TestParseTSFilesWithoutCompiler
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: TS のコンパイラが無いときに読めないものを止める
+    component: check
+  - name: TestParseTSFiles
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: TS の import をコンパイラで読む（手書きの字句の読みですり抜けた形を含む）
+    component: check
+  - name: TestParseTSFilesCompilerChecks
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: 下の階層の偽のコンパイラ・出力の欠け・対応の外の版・時間切れ・NODE_OPTIONS で TS の検査を変えさせない
+    component: check
+  - name: TestE2ETS
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: TS の決まりを破る import が落ち、読めない所は注意か 2 になり、ほかの検査の結果も出る
+    component: cli
+  - name: TestE2EGoEdges
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: Go の読めない外のパッケージ・ignore の台本・除外・from の綴り違いの扱い
+    component: cli

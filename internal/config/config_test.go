@@ -30,6 +30,7 @@ deps:
         reason: 画面の道具を使わない
 guards:
   - name: TestClosedYear
+    package: ex.com/app/engine
     reason: 締めた年度は変えない
     component: engine
 `

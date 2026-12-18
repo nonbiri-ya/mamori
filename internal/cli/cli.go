@@ -38,7 +38,9 @@ const usage = `mamori ` + Version + ` — 決定的な守りの検査
   mamori contract <path> [--json] [-C <dir>]
   mamori version
 
-設定はリポジトリの根の .mamori.yaml。終了の番号は 0（通る）・1（落ちる）・2（設定の誤り）。
+設定はリポジトリの根の .mamori.yaml。
+終了の番号は 0（通る）・1（落ちる。diff は守りを緩めうる変更がある）・2（設定・入力の誤り、検査ができない）。
+check は、検査の 1 つができなくても、ほかの検査の結果を出す。
 `
 
 // env はコマンドの入出力。
@@ -155,6 +157,7 @@ func (e *env) writeJSON(v any) error {
 // checkReport は mamori check --json の形。
 type checkReport struct {
 	OK      bool            `json:"ok"`
+	Exit    int             `json:"exit"`
 	Root    string          `json:"root"`
 	Results []*check.Result `json:"results"`
 }
@@ -194,7 +197,7 @@ func (e *env) check(args []string) (int, error) {
 			return 0, err
 		}
 	}
-	rep := checkReport{OK: true, Root: root}
+	rep := checkReport{OK: true, Exit: ExitOK, Root: root}
 	for _, name := range check.All {
 		if !slices.Contains(selected, name) {
 			continue
@@ -211,10 +214,18 @@ func (e *env) check(args []string) (int, error) {
 			r, err = e.guards(cfg, *testJSON, *strict)
 		}
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", name, err)
+			// 検査の 1 つができなくても、ほかの検査の結果は出す
+			r = check.ErrorResult(name, err)
 		}
-		if r.Status == check.StatusFail {
+		switch r.Status {
+		case check.StatusError:
 			rep.OK = false
+			rep.Exit = ExitError
+		case check.StatusFail:
+			rep.OK = false
+			if rep.Exit == ExitOK {
+				rep.Exit = ExitFail
+			}
 		}
 		rep.Results = append(rep.Results, r)
 	}
@@ -225,18 +236,15 @@ func (e *env) check(args []string) (int, error) {
 	} else {
 		e.printCheck(rep)
 	}
-	if !rep.OK {
-		return ExitFail, nil
-	}
-	return ExitOK, nil
+	return rep.Exit, nil
 }
 
 func (e *env) guards(cfg *config.Config, testJSON string, strict bool) (*check.Result, error) {
 	if len(cfg.Guards) == 0 {
-		return &check.Result{Check: check.Guards, Status: check.StatusSkipped, Summary: "守りの試験の一覧が無い", Findings: []check.Finding{}}, nil
+		return &check.Result{Check: check.Guards, Status: check.StatusSkipped, Summary: "守りの試験の一覧が無い", Findings: []check.Finding{}, Notes: []string{}}, nil
 	}
 	if testJSON == "" {
-		r := &check.Result{Check: check.Guards, Status: check.StatusSkipped, Summary: "--test-json が無いので飛ばした（--strict なら落ちる）", Findings: []check.Finding{}}
+		r := &check.Result{Check: check.Guards, Status: check.StatusSkipped, Summary: "--test-json が無いので飛ばした（--strict なら落ちる）", Findings: []check.Finding{}, Notes: []string{}}
 		if strict {
 			r.Status = check.StatusFail
 			r.Findings = append(r.Findings, check.Finding{Message: "--strict では --test-json（go test -json の出力）が要る"})
@@ -255,16 +263,20 @@ func (e *env) guards(cfg *config.Config, testJSON string, strict bool) (*check.R
 	return check.CheckGuards(cfg, in)
 }
 
-var statusLabel = map[string]string{check.StatusOK: "通る", check.StatusFail: "落ちる", check.StatusSkipped: "飛ばした"}
+var statusLabel = map[string]string{check.StatusOK: "通る", check.StatusFail: "落ちる", check.StatusSkipped: "飛ばした", check.StatusError: "検査ができない"}
 
 func (e *env) printCheck(rep checkReport) {
 	w := e.stdout
 	fmt.Fprintf(w, "mamori check（%s）\n", rep.Root)
-	failed := 0
+	failed, errored := 0, 0
 	for _, r := range rep.Results {
 		fmt.Fprintf(w, "\n[%s] %s: %s\n", statusLabel[r.Status], r.Check, r.Summary)
-		if r.Status == check.StatusFail {
+		switch r.Status {
+		case check.StatusFail:
 			failed++
+		case check.StatusError:
+			errored++
+			fmt.Fprintf(w, "  - %s\n", r.Error)
 		}
 		for _, f := range r.Findings {
 			loc := f.Path
@@ -280,11 +292,17 @@ func (e *env) printCheck(rep checkReport) {
 				fmt.Fprintf(w, "    理由: %s\n", f.Reason)
 			}
 		}
+		for _, n := range r.Notes {
+			fmt.Fprintf(w, "  注意: %s\n", n)
+		}
 	}
-	if failed == 0 {
-		fmt.Fprintln(w, "\n結果: 通る")
-	} else {
+	switch {
+	case errored > 0:
+		fmt.Fprintf(w, "\n結果: 検査ができない（%d つの検査）。落ちた検査 %d\n", errored, failed)
+	case failed > 0:
 		fmt.Fprintf(w, "\n結果: 落ちる（%d つの検査）\n", failed)
+	default:
+		fmt.Fprintln(w, "\n結果: 通る")
 	}
 }
 
@@ -359,11 +377,20 @@ func (e *env) diff(args []string) (int, error) {
 		return 0, err
 	}
 	changes := diff.Compare(baseSide, head)
-	if *asJSON {
-		return ExitOK, e.writeJSON(map[string]any{"base": *base, "loosening": diff.Loosening(changes), "changes": nonNil(changes)})
+	// 守りを緩めうる変更があれば 1。緩めてよいかは、PR のマージで人が決める。基点に設定が無ければ（mamori を入れる変更）緩めるものは無い
+	loosening := diff.Loosening(changes)
+	if baseSide.Missing {
+		loosening = 0
 	}
-	fmt.Fprint(e.stdout, diff.Markdown(*base, changes))
-	return ExitOK, nil
+	code := ExitOK
+	if loosening > 0 {
+		code = ExitFail
+	}
+	if *asJSON {
+		return code, e.writeJSON(map[string]any{"base": *base, "base_has_config": !baseSide.Missing, "loosening": loosening, "changes": nonNil(changes)})
+	}
+	fmt.Fprint(e.stdout, diff.Markdown(*base, changes, loosening))
+	return code, nil
 }
 
 // loadBase は基点の設定と表を読む。基点に設定が無ければ空の表とする（mamori を入れる PR）。
@@ -374,6 +401,7 @@ func loadBase(root, ref string) (diff.Side, error) {
 	}
 	side := diff.Side{Config: &config.Config{Version: config.SupportedVersion}}
 	if !found {
+		side.Missing = true
 		return side, nil
 	}
 	if side.Config, err = config.Parse(b); err != nil {

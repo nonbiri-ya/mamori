@@ -50,6 +50,7 @@ guards:
     reason: 締めた年度は変えない
     component: engine
   - name: TestBalance
+    package: ex.com/app/engine
     reason: 貸借が合う
     component: engine
 `
@@ -342,9 +343,9 @@ func TestE2E(t *testing.T) {
 		r.write("db/002.sql", "create table b (id integer);\n")
 		r.expect(0, nil, "pin", "db/002.sql")
 		r.write(".mamori.yaml", strings.Replace(strings.Replace(e2eConfig,
-			"  - name: TestBalance\n    reason: 貸借が合う\n    component: engine\n", "", 1),
+			"  - name: TestBalance\n    package: ex.com/app/engine\n    reason: 貸借が合う\n    component: engine\n", "", 1),
 			"reason: 層は下向き", "reason: 層は下向き（変えた）", 1))
-		out := r.expect(0, []string{"基点 `HEAD`", "守りを緩めうる変更が 2 件", "| 固定したファイル | 足した | `db/002.sql`", "| 守りの試験 | 消した | `TestBalance`", "| 依存の決まり（Go） | 変えた |"}, "diff", "--base", "HEAD")
+		out := r.expect(1, []string{"基点 `HEAD`", "守りを緩めうる変更が 2 件", "| 固定したファイル | 足した | `db/002.sql`", "| 守りの試験 | 消した | `ex.com/app/engine TestBalance`", "| 依存の決まり（Go） | 変えた |"}, "diff", "--base", "HEAD")
 		if strings.Contains(out, "db/001.sql") {
 			t.Errorf("変えていない表が出た:\n%s", out)
 		}
@@ -355,10 +356,10 @@ func TestE2E(t *testing.T) {
 			Loosening int
 			Changes   []struct{ Table, Kind, Key string }
 		}
-		if err := json.Unmarshal([]byte(r.expect(0, nil, "diff", "--base", "HEAD", "--json")), &gotJSON); err != nil || len(gotJSON.Changes) != 3 || gotJSON.Loosening != 2 {
+		if err := json.Unmarshal([]byte(r.expect(1, nil, "diff", "--base", "HEAD", "--json")), &gotJSON); err != nil || len(gotJSON.Changes) != 3 || gotJSON.Loosening != 2 {
 			t.Fatalf("%+v %v", gotJSON, err)
 		}
-		if err := json.Unmarshal([]byte(r.expect(0, nil, "diff", "--base", "HEAD", "--json")), &got); err != nil || len(got.Changes) != 3 {
+		if err := json.Unmarshal([]byte(r.expect(1, nil, "diff", "--base", "HEAD", "--json")), &got); err != nil || len(got.Changes) != 3 {
 			t.Fatalf("%+v %v", got, err)
 		}
 		r.expect(2, []string{"基点"}, "diff", "--base", "no-such-ref")
@@ -415,7 +416,7 @@ func TestE2EScope(t *testing.T) {
 		r.t = t
 		defer r.reset()
 		r.write(".mamori.yaml", e2eConfig)
-		r.expect(0, []string{"守りを緩めうる変更が 1 件", "| 検査の範囲の設定 | 変えた | `deps.go.tests` | true | false |"}, "diff", "--base", "HEAD")
+		r.expect(1, []string{"守りを緩めうる変更が 1 件", "| 検査の範囲の設定 | 変えた | `deps.go.tests` | true | false |"}, "diff", "--base", "HEAD")
 	})
 
 	t.Run("dir を Go のパッケージの無い所へ変えると落ち、diff --base に出る", func(t *testing.T) {
@@ -425,7 +426,7 @@ func TestE2EScope(t *testing.T) {
 		r.write(".mamori.yaml", strings.Replace(strings.Replace(testsCfg, "dir: app", "dir: tools", 1),
 			"paths: [\"docs/**\"]", "paths: [\"docs/**\", \"tools/**\"]", 1))
 		r.expect(1, []string{"[落ちる] deps", "Go のパッケージが 0"}, "check", "--only", "deps")
-		r.expect(0, []string{"| 検査の範囲の設定 | 変えた | `deps.go.dir` | app | tools |"}, "diff", "--base", "HEAD")
+		r.expect(1, []string{"| 検査の範囲の設定 | 変えた | `deps.go.dir` | app | tools |"}, "diff", "--base", "HEAD")
 	})
 
 	t.Run("from がどれにも当たらない決まりは設定の誤り", func(t *testing.T) {
@@ -449,7 +450,7 @@ func TestE2ETS(t *testing.T) {
 	r := newRepo(t)
 	testutil.LinkTypeScript(t, r.root, tsDir)
 	r.commitConfig(withTS(e2eConfig), "TS の決まり")
-	r.expect(0, []string{"TS のファイル 2（決まり 1）", "結果: 通る"}, "check", "--only", "deps,owners")
+	r.expect(0, []string{"TS のファイル 2（決まり 1、TypeScript ", "結果: 通る"}, "check", "--only", "deps,owners")
 
 	cases := []struct{ name, src, want string }{
 		{"相対の import", "// import x from 'react'\nimport { B } from \"../ui/button\";\n", "web/domain/view.ts:2"},
@@ -468,11 +469,38 @@ func TestE2ETS(t *testing.T) {
 		})
 	}
 
-	t.Run("式で組み立てた指定は読めないので 2", func(t *testing.T) {
+	t.Run("式で組み立てた指定はそのファイルの注意にして続け、exclude で消える", func(t *testing.T) {
 		r.t = t
 		defer r.reset()
-		r.write("web/domain/view.ts", "const p = '../ui/button';\nconst m = import(p);\n")
-		r.expect(2, []string{"TS の import を読めない", "web/domain/view.ts:2"}, "check", "--only", "deps")
+		r.write("web/domain/i18n.ts", "export const load = (l: string) => import(`./locales/${l}.json`);\n")
+		r.write("web/domain/view.ts", "import { B } from \"../ui/button\";\n")
+		r.write("app/util/util.go", "package util\n")
+		out := r.expect(1, []string{"注意: web/domain/i18n.ts:1", "web/domain/view.ts:1", "[落ちる] owners", "app/util/util.go"}, "check", "--only", "deps,pins,owners")
+		if strings.Contains(out, "検査ができない") {
+			t.Errorf("式の指定で検査が止まった:\n%s", out)
+		}
+		r.write(".mamori.yaml", strings.Replace(withTS(e2eConfig), "  ts:\n", "  ts:\n    exclude: [\"web/domain/i18n.ts\"]\n", 1))
+		if out := r.expect(1, nil, "check", "--only", "deps"); strings.Contains(out, "注意") {
+			t.Errorf("exclude に入れても注意が残る:\n%s", out)
+		}
+		r.expect(1, []string{"| 検査の範囲の設定 | 変えた | `deps.ts.exclude` | なし | web/domain/i18n.ts |"}, "diff", "--base", "HEAD")
+	})
+
+	t.Run("構文の誤りは 2 でも、ほかの検査の結果を出す", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("web/domain/view.ts", "import { from \"../ui/button\";\n")
+		r.write("app/util/util.go", "package util\n")
+		r.expect(2, []string{"[検査ができない] deps", "web/domain/view.ts:1 構文の誤り", "[落ちる] owners", "app/util/util.go"}, "check", "--only", "deps,owners")
+	})
+
+	t.Run("下の階層の偽のコンパイラは使わない", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("web/domain/node_modules/typescript/package.json", `{"name": "typescript", "version": "5.0.0", "main": "index.js"}`)
+		r.write("web/domain/node_modules/typescript/index.js", "process.stdout.write('[]'); process.exit(0);\n")
+		r.write("web/domain/view.ts", "import { B } from \"../ui/button\";\n")
+		r.expect(1, []string{"web/domain/view.ts:1", "../ui/button を import"}, "check", "--only", "deps")
 	})
 
 	t.Run("ファイルの決まり", func(t *testing.T) {
@@ -485,7 +513,7 @@ func TestE2ETS(t *testing.T) {
 		if err := os.Remove(filepath.Join(r.root, "node_modules", "typescript")); err != nil {
 			t.Fatal(err)
 		}
-		r.expect(2, []string{"node_modules/typescript が無い"}, "check", "--only", "deps")
+		r.expect(2, []string{"[検査ができない] deps", "node_modules/typescript が無い"}, "check", "--only", "deps")
 	})
 }
 
@@ -493,6 +521,57 @@ func TestE2ETS(t *testing.T) {
 func TestE2ETSWithoutCompiler(t *testing.T) {
 	r := newRepo(t)
 	r.commitConfig(withTS(e2eConfig), "TS の決まり")
-	r.expect(2, []string{"TS の import を読めない", "node_modules/typescript が無い"}, "check")
+	r.expect(2, []string{"[検査ができない] deps", "設定のある根に node_modules/typescript が無い", "[通る] pins", "[通る] owners"}, "check")
 	r.expect(0, nil, "check", "--only", "pins,owners")
+}
+
+// Go の読めない外のパッケージ・ビルドに入らない台本・除外・go.mod の読み
+func TestE2EGoEdges(t *testing.T) {
+	r := newRepo(t)
+
+	t.Run("決まりと関わらない所の読めない外のパッケージは注意", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("app/store/dom_js.go", "package store\n\nimport _ \"syscall/js\"\n")
+		out := r.expect(0, []string{"[通る] deps", "注意: syscall/js を go list で読めない"}, "check", "--only", "deps,pins,owners")
+		if strings.Contains(out, "検査ができない") {
+			t.Errorf("%s", out)
+		}
+	})
+
+	t.Run("間接の決まりから辿れる読めない外のパッケージは 2 でも、ほかの検査の結果を出す", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("app/engine/dom_js.go", "package engine\n\nimport _ \"syscall/js\"\n")
+		r.write("app/util/util.go", "package util\n")
+		r.expect(2, []string{"[検査ができない] deps", "syscall/js（ex.com/app/engine から辿る）", "[落ちる] owners", "app/util/util.go"}, "check", "--only", "deps,owners")
+		// そのファイルを外せば通る
+		r.write(".mamori.yaml", strings.Replace(e2eConfig, "    dir: app\n", "    dir: app\n    exclude: [\"app/engine/*_js.go\"]\n", 1))
+		r.expect(0, []string{"[通る] deps"}, "check", "--only", "deps")
+		r.expect(1, []string{"| 検査の範囲の設定 | 変えた | `deps.go.exclude` | なし | app/engine/*_js.go |"}, "diff", "--base", "HEAD")
+	})
+
+	t.Run("//go:build ignore の台本は読まない", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("app/engine/gen.go", "//go:build ignore\n\npackage main\n\nimport _ \"net/http\"\n")
+		r.expect(0, []string{"[通る] deps"}, "check", "--only", "deps")
+		// ignore だけでない式は読む
+		r.write("app/engine/gen.go", "//go:build ignore || linux\n\npackage engine\n\nimport _ \"net/http\"\n")
+		r.expect(1, []string{"app/engine/gen.go", "net/http を import"}, "check", "--only", "deps")
+	})
+
+	t.Run("from の並びの 1 つだけが当たらないのも設定の誤り", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write(".mamori.yaml", strings.Replace(e2eConfig, `from: ["ex.com/app/engine/**"]`, `from: ["ex.com/app/engine/**", "ex.com/app/enigne/**"]`, 1))
+		r.expect(2, []string{"[検査ができない] deps", "from[1]: ex.com/app/enigne/** が Go のパッケージのどれにも当たらない"}, "check", "--only", "deps")
+	})
+
+	t.Run("go.mod の module の行のコメント", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("app/go.mod", "module ex.com/app // 合成\n\ngo 1.22\n")
+		r.expect(0, []string{"[通る] deps"}, "check", "--only", "deps")
+	})
 }

@@ -1,0 +1,8 @@
+{
+  "name": "mamori-test-typescript",
+  "private": true,
+  "description": "mamori の試験が TS の import を読むときに使う TypeScript（版を固定する）。npm ci --prefix internal/testutil/typescript で入れる",
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

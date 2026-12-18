@@ -5,22 +5,25 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
 // TypeScriptDir は、試験に使う TypeScript のコンパイラ（node_modules/typescript のディレクトリ）を返す。
-// MAMORI_TEST_TYPESCRIPT に置き場を書く。無い・node が無いときは試験を飛ばす（ネットワークで取らない）。
+// 既定は、版を固定した internal/testutil/typescript（npm ci --prefix internal/testutil/typescript で入れる）。
+// MAMORI_TEST_TYPESCRIPT で別の置き場を渡せる。無い・node が無いときは試験を落とす（TS の読みを試さずに通さない）。
 func TypeScriptDir(t *testing.T) string {
 	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Fatal("node が無い（TS の読みの試験に要る）")
+	}
 	dir := os.Getenv("MAMORI_TEST_TYPESCRIPT")
 	if dir == "" {
-		t.Skip("MAMORI_TEST_TYPESCRIPT（node_modules/typescript の置き場）が無い")
-	}
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node が無い")
+		_, self, _, _ := runtime.Caller(0)
+		dir = filepath.Join(filepath.Dir(self), "typescript", "node_modules", "typescript")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "package.json")); err != nil {
-		t.Fatalf("MAMORI_TEST_TYPESCRIPT が typescript のディレクトリでない: %v", err)
+		t.Fatalf("TypeScript が無い（npm ci --prefix internal/testutil/typescript で入れる）: %v", err)
 	}
 	return dir
 }

@@ -37,6 +37,7 @@ deps:
         reason: 画面を知らない
 guards:
   - name: TestByComponent
+    package: ex.com/app/other
     reason: c
     component: engine
   - name: TestByPackage

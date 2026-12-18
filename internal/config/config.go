@@ -63,13 +63,17 @@ type GoDeps struct {
 	// Dir は go.mod のあるディレクトリ（リポジトリの根からの相対）。
 	Dir string `yaml:"dir,omitempty" json:"dir,omitempty"`
 	// Tests が true なら、試験のファイルの import も見る。
-	Tests bool       `yaml:"tests,omitempty" json:"tests,omitempty"`
-	Rules []DepsRule `yaml:"rules" json:"rules"`
+	Tests bool `yaml:"tests,omitempty" json:"tests,omitempty"`
+	// Exclude は読まないファイルの glob（リポジトリの根からの相対）。
+	Exclude []string   `yaml:"exclude,omitempty" json:"exclude,omitempty"`
+	Rules   []DepsRule `yaml:"rules" json:"rules"`
 }
 
 // TSDeps は TS の決まり。from はファイルの glob、deny は import の指定（書いたまま）か、相対の指定を解いたリポジトリの中のパスの glob。
 type TSDeps struct {
-	Rules []DepsRule `yaml:"rules" json:"rules"`
+	// Exclude は読まないファイルの glob（リポジトリの根からの相対）。
+	Exclude []string   `yaml:"exclude,omitempty" json:"exclude,omitempty"`
+	Rules   []DepsRule `yaml:"rules" json:"rules"`
 }
 
 // DepsRule は「from は deny を使ってはいけない。理由は reason」の 1 行。
@@ -89,8 +93,8 @@ type Pins struct {
 // Guard は守りの試験。
 type Guard struct {
 	Name string `yaml:"name" json:"name"`
-	// Package は試験のパッケージの import パスの glob。空なら、どのパッケージでもよい。
-	Package   string `yaml:"package,omitempty" json:"package,omitempty"`
+	// Package は試験のパッケージの import パスの glob。必ず書く（ほかのパッケージの同じ名前の試験で通さない）。
+	Package   string `yaml:"package" json:"package"`
 	Reason    string `yaml:"reason" json:"reason"`
 	Component string `yaml:"component,omitempty" json:"component,omitempty"`
 }
@@ -243,9 +247,11 @@ func (c *Config) validate() error {
 		if c.Deps.Go.Dir != "" {
 			relPath("deps.go.dir", c.Deps.Go.Dir)
 		}
+		globs("deps.go.exclude", c.Deps.Go.Exclude)
 		rules("deps.go", c.Deps.Go.Rules, true)
 	}
 	if c.Deps.TS != nil {
+		globs("deps.ts.exclude", c.Deps.TS.Exclude)
 		rules("deps.ts", c.Deps.TS.Rules, false)
 	}
 	if c.Pins.File != "" {
@@ -269,7 +275,9 @@ func (c *Config) validate() error {
 		if strings.TrimSpace(g.Reason) == "" {
 			add("%s(%s): reason（理由）を書く", where, g.Name)
 		}
-		if g.Package != "" {
+		if g.Package == "" {
+			add("%s(%s): package（試験のパッケージの import パス）を書く", where, g.Name)
+		} else {
 			globs(where+".package", []string{g.Package})
 		}
 		if g.Component != "" && !seen[g.Component] {

@@ -20,7 +20,7 @@ const (
 	TableComponents      = "components"
 	TableOwnersGenerated = "owners.generated"
 	TableOwnersExclude   = "owners.exclude"
-	// TableSettings は検査の範囲を変える設定（deps.go の有無・dir・tests、deps.ts の有無、pins.file）。
+	// TableSettings は検査の範囲を変える設定（deps.go の有無・dir・tests・exclude、deps.ts の有無・exclude、pins.file）。
 	TableSettings = "settings"
 )
 
@@ -58,6 +58,8 @@ const (
 type Side struct {
 	Config *config.Config
 	Pins   []check.Pin
+	// Missing は、その側に設定が無い（mamori を入れる変更の基点）。
+	Missing bool
 }
 
 // Compare は 2 つの表の変化を返す。順は表・種類・キー。
@@ -145,24 +147,52 @@ func depsMap(c *config.Config, goRules bool) map[string]string {
 	return m
 }
 
+// settingsAbsent は、deps.go・deps.ts の節が無いときの、その下の設定の値。
+const settingsAbsent = "（節が無い）"
+
 // settingsMap は検査の範囲を変える設定を、いつも同じキーで並べる（有無の変化も「変えた」で出す）。
 func settingsMap(c *config.Config) map[string]string {
 	m := map[string]string{
-		"deps.go":       "なし",
-		"deps.go.dir":   "なし",
-		"deps.go.tests": "なし",
-		"deps.ts":       "なし",
-		"pins.file":     c.PinsPath(),
+		"deps.go":         "なし",
+		"deps.go.dir":     settingsAbsent,
+		"deps.go.tests":   settingsAbsent,
+		"deps.go.exclude": settingsAbsent,
+		"deps.ts":         "なし",
+		"deps.ts.exclude": settingsAbsent,
+		"pins.file":       c.PinsPath(),
+	}
+	list := func(ss []string) string {
+		if len(ss) == 0 {
+			return "なし"
+		}
+		return strings.Join(ss, ",")
 	}
 	if c.Deps.Go != nil {
 		m["deps.go"] = "あり"
 		m["deps.go.dir"] = c.GoDir()
 		m["deps.go.tests"] = fmt.Sprint(c.Deps.Go.Tests)
+		m["deps.go.exclude"] = list(c.Deps.Go.Exclude)
 	}
 	if c.Deps.TS != nil {
 		m["deps.ts"] = "あり"
+		m["deps.ts.exclude"] = list(c.Deps.TS.Exclude)
 	}
 	return m
+}
+
+// settingLoosens は、設定の変化が検査を緩めうるかを返す。節を足す・試験のファイルを見始めるのは緩めない。
+// dir・exclude・pins.file は、どう変えても見る範囲が変わるので緩めうるとする。
+func settingLoosens(c Change) bool {
+	switch {
+	case c.Before == settingsAbsent:
+		return false
+	case c.Key == "deps.go" || c.Key == "deps.ts":
+		return c.After == "なし"
+	case c.Key == "deps.go.tests":
+		return c.After == "false" || c.After == settingsAbsent
+	default:
+		return true
+	}
 }
 
 func componentsMap(c *config.Config) map[string]string {
@@ -197,27 +227,32 @@ func orNone(s string) string {
 
 var kindTitle = map[string]string{Added: "足した", Removed: "消した", Changed: "変えた"}
 
-// Loosening は守りを緩めうる変更（消した・変えた・持ち主の対象外を足した）の数を返す。
+// Loosening は守りを緩めうる変更（消した・変えた・持ち主の対象外を足した・検査の範囲を狭めた）の数を返す。
 func Loosening(changes []Change) int {
 	n := 0
 	for _, c := range changes {
-		if c.Kind != Added || c.Table == TableOwnersGenerated || c.Table == TableOwnersExclude {
+		switch {
+		case c.Table == TableSettings:
+			if settingLoosens(c) {
+				n++
+			}
+		case c.Kind != Added || c.Table == TableOwnersGenerated || c.Table == TableOwnersExclude:
 			n++
 		}
 	}
 	return n
 }
 
-// Markdown は PR の文に貼る形にする。
-func Markdown(base string, changes []Change) string {
+// Markdown は PR の文に貼る形にする。loosening は守りを緩めうる変更の数（基点に設定が無いときは 0 を渡す）。
+func Markdown(base string, changes []Change, loosening int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "### mamori の表の変更（基点 `%s`）\n\n", base)
 	if len(changes) == 0 {
 		b.WriteString("変更なし\n")
 		return b.String()
 	}
-	if loosened := Loosening(changes); loosened > 0 {
-		fmt.Fprintf(&b, "**守りを緩めうる変更が %d 件ある（消した・変えた・対象外を足した）。理由を PR の文に書く**\n\n", loosened)
+	if loosened := loosening; loosened > 0 {
+		fmt.Fprintf(&b, "**守りを緩めうる変更が %d 件ある（消した・変えた・対象外を足した・検査の範囲を狭めた）。理由を PR の文に書く**\n\n", loosened)
 	}
 	b.WriteString("| 表 | 変化 | 対象 | 前 | 後 |\n|---|---|---|---|---|\n")
 	for _, c := range changes {

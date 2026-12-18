@@ -2,15 +2,17 @@ package check
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
+	"time"
 
 	"github.com/nonbiri-ya/mamori/internal/config"
 	"github.com/nonbiri-ya/mamori/internal/glob"
@@ -36,9 +38,17 @@ type TSImport struct {
 }
 
 type tsUnreadable struct {
-	Line   int    `json:"line"`
+	Line int `json:"line"`
+	// Kind は tsUnreadableSyntax（構文の誤り）か tsUnreadableComputed（式で組み立てた指定）。
+	Kind   string `json:"kind"`
 	Reason string `json:"reason"`
 }
+
+// 読めなかったわけ（ts_imports.js の kind と同じ値）。
+const (
+	tsUnreadableSyntax   = "syntax"
+	tsUnreadableComputed = "computed"
+)
 
 type tsParsed struct {
 	Rel        string         `json:"rel"`
@@ -53,88 +63,132 @@ func (e *TSInputError) Error() string {
 	return "TS の import を読めない: " + strings.Join(e.Msgs, "; ")
 }
 
-// findTypeScript は、file のディレクトリから根まで上へ node_modules/typescript を探す。
-func findTypeScript(root, file string) string {
-	for dir := path.Dir(file); ; dir = path.Dir(dir) {
-		cand := filepath.Join(root, filepath.FromSlash(dir), "node_modules", "typescript")
-		if _, err := os.Stat(filepath.Join(cand, "package.json")); err == nil {
-			return cand
-		}
-		if dir == "." || dir == "/" {
-			return ""
-		}
-	}
+// 対応する TypeScript の版（MinMajor.MinMinor 以上、MaxMajor 未満）。7 は createSourceFile を持つ入口が無い。
+const (
+	tsMinMajor = 3
+	tsMinMinor = 9
+	tsMaxMajor = 7
+)
+
+// TSSupportedVersions は対応する版の範囲の文言。
+var TSSupportedVersions = fmt.Sprintf("%d.%d 以上 %d 未満", tsMinMajor, tsMinMinor, tsMaxMajor)
+
+// tsTimeout は node で import を読む時間の上限。
+var tsTimeout = 2 * time.Minute
+
+// tsCompiler は使う TypeScript のコンパイラ。
+type tsCompiler struct {
+	Dir     string
+	Version string
 }
 
-// parseTSFiles は、ファイルごとに近い node_modules/typescript を使って import を読む。
-// コンパイラが無い・node が無い・構文の誤り・式で組み立てた指定は TSInputError にする。
-func parseTSFiles(root string, files []string) (map[string]tsParsed, error) {
-	groups := map[string][]string{}
-	var missing []string
-	for _, f := range files {
-		tsDir := findTypeScript(root, f)
-		if tsDir == "" {
-			missing = append(missing, f)
-			continue
+// findTypeScript は、設定のある根の node_modules/typescript だけを使う（下の階層の node_modules は使わない。
+// 下に置いた別物のコンパイラで結果を変えさせない）。版が対応の外なら TSInputError。
+func findTypeScript(root string) (*tsCompiler, error) {
+	dir := filepath.Join(root, "node_modules", "typescript")
+	b, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return nil, &TSInputError{Msgs: []string{"設定のある根に node_modules/typescript が無い（npm ci などで入れる。対応する版は " + TSSupportedVersions + "）"}}
+	}
+	var pkg struct {
+		Name    string `json:"name"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(b, &pkg); err != nil || pkg.Name != "typescript" {
+		return nil, &TSInputError{Msgs: []string{"node_modules/typescript/package.json が typescript のものでない"}}
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(pkg.Version, "%d.%d", &major, &minor); err != nil {
+		return nil, &TSInputError{Msgs: []string{fmt.Sprintf("TypeScript の版 %q を読めない", pkg.Version)}}
+	}
+	if major < tsMinMajor || (major == tsMinMajor && minor < tsMinMinor) || major >= tsMaxMajor {
+		return nil, &TSInputError{Msgs: []string{fmt.Sprintf("TypeScript %s は対応の外（%s）", pkg.Version, TSSupportedVersions)}}
+	}
+	return &tsCompiler{Dir: dir, Version: pkg.Version}, nil
+}
+
+// nodeEnv は node に渡す環境変数。NODE_OPTIONS・NODE_PATH など NODE_ で始まるものは外す（先に別の台本を読ませない）。
+func nodeEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(kv), "NODE_") {
+			env = append(env, kv)
 		}
-		groups[tsDir] = append(groups[tsDir], f)
 	}
-	if len(missing) > 0 {
-		return nil, &TSInputError{Msgs: []string{fmt.Sprintf("node_modules/typescript が無い（npm ci などで入れる）: %s", strings.Join(missing, ", "))}}
+	return env
+}
+
+// parseTSFiles は、根の node_modules/typescript を使って import を読む。
+// コンパイラが無い・版が対応の外・node が無い・時間切れ・出力に入力のファイルが揃っていないときは TSInputError。
+// 読めなかった所（構文の誤り・式で組み立てた指定）は、ファイルごとの Unreadable に返す。
+func parseTSFiles(root string, files []string) (map[string]tsParsed, *tsCompiler, error) {
+	if len(files) == 0 {
+		return map[string]tsParsed{}, nil, nil
 	}
-	if len(groups) == 0 {
-		return map[string]tsParsed{}, nil
+	compiler, err := findTypeScript(root)
+	if err != nil {
+		return nil, nil, err
 	}
 	node, err := exec.LookPath("node")
 	if err != nil {
-		return nil, &TSInputError{Msgs: []string{"node が無い"}}
+		return nil, compiler, &TSInputError{Msgs: []string{"node が無い"}}
 	}
+	type inFile struct {
+		Abs string `json:"abs"`
+		Rel string `json:"rel"`
+	}
+	in := struct {
+		TS    string   `json:"ts"`
+		Files []inFile `json:"files"`
+	}{TS: compiler.Dir}
+	for _, f := range files {
+		in.Files = append(in.Files, inFile{Abs: filepath.Join(root, filepath.FromSlash(f)), Rel: f})
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, compiler, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), tsTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, "-e", tsImportsScript)
+	cmd.Dir = root
+	cmd.Env = nodeEnv()
+	cmd.Stdin = bytes.NewReader(b)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, compiler, &TSInputError{Msgs: []string{fmt.Sprintf("node が %s で終わらない（TypeScript %s）", tsTimeout, compiler.Version)}}
+	}
+	if err != nil {
+		return nil, compiler, &TSInputError{Msgs: []string{fmt.Sprintf("node（TypeScript %s）: %v: %s", compiler.Version, err, firstLine(stderr.String()))}}
+	}
+	var parsed []tsParsed
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, compiler, &TSInputError{Msgs: []string{"node の出力を読めない: " + err.Error()}}
+	}
+	// 出力に入力のファイルがちょうど 1 回ずつあるかを確かめる（欠けたファイルを import 0 件として通さない）
 	result := map[string]tsParsed{}
-	var unreadable []string
-	tsDirs := make([]string, 0, len(groups))
-	for d := range groups {
-		tsDirs = append(tsDirs, d)
+	want := map[string]bool{}
+	for _, f := range files {
+		want[f] = true
 	}
-	sort.Strings(tsDirs)
-	for _, tsDir := range tsDirs {
-		type inFile struct {
-			Abs string `json:"abs"`
-			Rel string `json:"rel"`
+	for _, p := range parsed {
+		if !want[p.Rel] || result[p.Rel].Rel != "" {
+			return nil, compiler, &TSInputError{Msgs: []string{"node の出力に、入力に無いか重なったファイルがある: " + p.Rel}}
 		}
-		in := struct {
-			TS    string   `json:"ts"`
-			Files []inFile `json:"files"`
-		}{TS: tsDir}
-		for _, f := range groups[tsDir] {
-			in.Files = append(in.Files, inFile{Abs: filepath.Join(root, filepath.FromSlash(f)), Rel: f})
-		}
-		b, err := json.Marshal(in)
-		if err != nil {
-			return nil, err
-		}
-		cmd := exec.Command(node, "-e", tsImportsScript)
-		cmd.Stdin = bytes.NewReader(b)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		out, err := cmd.Output()
-		if err != nil {
-			return nil, &TSInputError{Msgs: []string{fmt.Sprintf("node（%s）: %v: %s", tsDir, err, strings.TrimSpace(stderr.String()))}}
-		}
-		var parsed []tsParsed
-		if err := json.Unmarshal(out, &parsed); err != nil {
-			return nil, &TSInputError{Msgs: []string{"node の出力を読めない: " + err.Error()}}
-		}
-		for _, p := range parsed {
-			for _, u := range p.Unreadable {
-				unreadable = append(unreadable, fmt.Sprintf("%s:%d %s", p.Rel, u.Line, u.Reason))
-			}
-			result[p.Rel] = p
+		result[p.Rel] = p
+	}
+	var missing []string
+	for _, f := range files {
+		if _, ok := result[f]; !ok {
+			missing = append(missing, f)
 		}
 	}
-	if len(unreadable) > 0 {
-		return nil, &TSInputError{Msgs: unreadable}
+	if len(missing) > 0 {
+		return nil, compiler, &TSInputError{Msgs: []string{"node の出力に無いファイルがある: " + strings.Join(missing, ", ")}}
 	}
-	return result, nil
+	return result, compiler, nil
 }
 
 // tsResolveExts は、相対の指定を解いたパスから外して当てる拡張子（ESM の TS は .js と書く）。
@@ -169,19 +223,19 @@ func TSDenied(deny []string, file, spec string) bool {
 	return false
 }
 
-// checkTSDeps は TS の決まりを当て、確かめたファイルの数を返す。
-func checkTSDeps(root string, cfg *config.Config, files []string, r *Result) (int, error) {
-	rules := cfg.Deps.TS.Rules
-	matched := make([]int, len(rules))
+// checkTSDeps は TS の決まりを当て、確かめたファイルの数と、使ったコンパイラの文言を返す。
+// 構文の誤り・コンパイラの不具合は blocking（2）。式で組み立てた指定は、そのファイルの注意にして続ける。
+func checkTSDeps(root string, cfg *config.Config, files []string, r *Result) (n int, compiler string, blocking []string, err error) {
+	td := cfg.Deps.TS
+	matched := newGlobHits(td.Rules)
 	var targets []string
 	for _, f := range files {
-		if !IsTSFile(f) {
+		if !IsTSFile(f) || glob.MatchAny(td.Exclude, f) {
 			continue
 		}
 		hit := false
-		for i, rule := range rules {
-			if glob.MatchAny(rule.From, f) {
-				matched[i]++
+		for i := range td.Rules {
+			if matched.match(i, f) {
 				hit = true
 			}
 		}
@@ -189,16 +243,30 @@ func checkTSDeps(root string, cfg *config.Config, files []string, r *Result) (in
 			targets = append(targets, f)
 		}
 	}
-	if err := unmatchedRules("deps.ts", rules, matched, " TS のファイル"); err != nil {
-		return 0, err
+	if err := matched.unmatched("deps.ts", "TS のファイル"); err != nil {
+		return 0, "", nil, err
 	}
-	parsed, err := parseTSFiles(root, targets)
+	parsed, comp, err := parseTSFiles(root, targets)
+	if comp != nil {
+		compiler = fmt.Sprintf("、TypeScript %s", comp.Version)
+	}
+	var te *TSInputError
+	if errors.As(err, &te) {
+		return len(targets), compiler, te.Msgs, nil
+	}
 	if err != nil {
-		return 0, err
+		return 0, compiler, nil, err
 	}
 	for _, f := range targets {
+		for _, u := range parsed[f].Unreadable {
+			if u.Kind == tsUnreadableComputed {
+				r.note("%s:%d %s。このファイルのこの指定は確かめていない（deps.ts.exclude に入れると、この注意は消える）", f, u.Line, u.Reason)
+			} else {
+				blocking = append(blocking, fmt.Sprintf("%s:%d %s", f, u.Line, u.Reason))
+			}
+		}
 		for _, imp := range parsed[f].Imports {
-			for _, rule := range rules {
+			for _, rule := range td.Rules {
 				if glob.MatchAny(rule.From, f) && TSDenied(rule.Deny, f, imp.Spec) {
 					r.fail(Finding{Path: fmt.Sprintf("%s:%d", f, imp.Line), Subject: imp.Spec,
 						Message: fmt.Sprintf("%s を import している", imp.Spec), Reason: rule.Reason})
@@ -206,5 +274,5 @@ func checkTSDeps(root string, cfg *config.Config, files []string, r *Result) (in
 			}
 		}
 	}
-	return len(targets), nil
+	return len(targets), compiler, blocking, nil
 }

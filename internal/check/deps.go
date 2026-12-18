@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/nonbiri-ya/mamori/internal/config"
+	"github.com/nonbiri-ya/mamori/internal/glob"
 )
 
 // CheckDeps は依存の向きの決まりを当てる。files は TS の対象を選ぶためのリポジトリのファイルの一覧。
@@ -17,22 +18,25 @@ import (
 func CheckDeps(root string, cfg *config.Config, files []string) (*Result, error) {
 	r := newResult(Deps)
 	var parts []string
+	var blocking []string
 	if cfg.Deps.Go != nil {
-		n, err := checkGoDeps(root, cfg, r)
+		n, b, err := checkGoDeps(root, cfg, r)
 		if err != nil {
 			return nil, err
 		}
+		blocking = append(blocking, b...)
 		if n == 0 {
 			r.fail(Finding{Path: cfg.GoDir(), Message: "Go のパッケージが 0（deps.go.dir が違う・Go のファイルが無い）"})
 		}
 		parts = append(parts, fmt.Sprintf("Go のパッケージ %d（決まり %d）", n, len(cfg.Deps.Go.Rules)))
 	}
 	if cfg.Deps.TS != nil {
-		n, err := checkTSDeps(root, cfg, files, r)
+		n, compiler, b, err := checkTSDeps(root, cfg, files, r)
 		if err != nil {
 			return nil, err
 		}
-		parts = append(parts, fmt.Sprintf("TS のファイル %d（決まり %d）", n, len(cfg.Deps.TS.Rules)))
+		blocking = append(blocking, b...)
+		parts = append(parts, fmt.Sprintf("TS のファイル %d（決まり %d%s）", n, len(cfg.Deps.TS.Rules), compiler))
 	}
 	if len(parts) == 0 {
 		r.Status = StatusSkipped
@@ -40,15 +44,48 @@ func CheckDeps(root string, cfg *config.Config, files []string) (*Result, error)
 		return r, nil
 	}
 	r.Summary = strings.Join(parts, "、") + "を確かめた"
+	if len(blocking) > 0 {
+		// 見つけた所見は残し、確かめられない所があることを誤り（2）として出す
+		r.Status = StatusError
+		r.Error = strings.Join(blocking, "; ")
+	}
 	return r, nil
 }
 
-// unmatchedRules は、from がどれにも当たらなかった決まりを設定の誤りにする。
-func unmatchedRules(where string, rules []config.DepsRule, matched []int, target string) error {
+// globHits は、決まりの from の glob ごとに、当たった数を数える。
+type globHits struct {
+	rules []config.DepsRule
+	hits  [][]int
+}
+
+func newGlobHits(rules []config.DepsRule) *globHits {
+	h := &globHits{rules: rules, hits: make([][]int, len(rules))}
+	for i, r := range rules {
+		h.hits[i] = make([]int, len(r.From))
+	}
+	return h
+}
+
+// match は、決まり ri の from のどれかが name に当たるかを返し、当たった glob を数える。
+func (h *globHits) match(ri int, name string) bool {
+	hit := false
+	for gi, g := range h.rules[ri].From {
+		if glob.Match(g, name) {
+			h.hits[ri][gi]++
+			hit = true
+		}
+	}
+	return hit
+}
+
+// unmatched は、どれにも当たらなかった from の glob を設定の誤りにする（並びの 1 つだけの綴り違いも拾う）。
+func (h *globHits) unmatched(where, target string) error {
 	var msgs []string
-	for i, n := range matched {
-		if n == 0 {
-			msgs = append(msgs, fmt.Sprintf("%s.rules[%d]: from（%s）が%sのどれにも当たらない", where, i, strings.Join(rules[i].From, ","), target))
+	for ri, gs := range h.hits {
+		for gi, n := range gs {
+			if n == 0 {
+				msgs = append(msgs, fmt.Sprintf("%s.rules[%d].from[%d]: %s が %sのどれにも当たらない", where, ri, gi, h.rules[ri].From[gi], target))
+			}
 		}
 	}
 	if len(msgs) > 0 {
@@ -67,6 +104,7 @@ func GoModulePath(root string, cfg *config.Config) (string, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		if rest, ok := strings.CutPrefix(strings.TrimSpace(sc.Text()), "module"); ok {
+			rest, _, _ = strings.Cut(rest, "//")
 			if mod := strings.Trim(strings.TrimSpace(rest), `"`); mod != "" {
 				return mod, nil
 			}

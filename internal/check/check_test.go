@@ -205,21 +205,28 @@ const guardsCfg = `
 version: 1
 guards:
   - name: TestPass
+    package: ex.com/m/a
     reason: r1
   - name: TestSkip
+    package: ex.com/m/a
     reason: r2
   - name: TestGone
+    package: ex.com/m/a
     reason: r3
   - name: TestFail
+    package: ex.com/m/a
     reason: r4
   - name: TestOther
     package: ex.com/m/a
     reason: r5
   - name: TestSub/case
+    package: ex.com/m/a
     reason: r6
   - name: TestParent
+    package: ex.com/m/a
     reason: r7
   - name: TestTwice
+    package: ex.com/m/a
     reason: r8
 `
 

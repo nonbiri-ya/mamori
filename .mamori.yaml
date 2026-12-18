@@ -23,11 +23,11 @@ components:
     description: 下の道具（glob・git の読み取り）
     paths: ["internal/glob/**", "internal/gitx/**"]
   - name: testutil
-    description: 試験だけが使う道具（TypeScript のコンパイラの置き場）
+    description: 試験だけが使う道具（版を固定した TypeScript のコンパイラ）
     paths: ["internal/testutil/**"]
   - name: build
     description: ビルド・版・lint の設定
-    paths: ["go.mod", "go.sum", "mise.toml", ".golangci.yml"]
+    paths: ["go.mod", "go.sum", "mise.toml", ".golangci.yml", ".gitignore"]
 owners:
   exclude: ["README.md"]
 deps:
@@ -68,3 +68,19 @@ guards:
     package: github.com/nonbiri-ya/mamori/internal/check
     reason: TS のコンパイラが無いときに読めないものを止める
     component: check
+  - name: TestParseTSFiles
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: TS の import をコンパイラで読む（手書きの字句の読みですり抜けた形を含む）
+    component: check
+  - name: TestParseTSFilesCompilerChecks
+    package: github.com/nonbiri-ya/mamori/internal/check
+    reason: 下の階層の偽のコンパイラ・出力の欠け・対応の外の版・時間切れ・NODE_OPTIONS で TS の検査を変えさせない
+    component: check
+  - name: TestE2ETS
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: TS の決まりを破る import が落ち、読めない所は注意か 2 になり、ほかの検査の結果も出る
+    component: cli
+  - name: TestE2EGoEdges
+    package: github.com/nonbiri-ya/mamori/internal/cli
+    reason: Go の読めない外のパッケージ・ignore の台本・除外・from の綴り違いの扱い
+    component: cli

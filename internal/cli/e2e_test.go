@@ -1,0 +1,346 @@
+package cli
+
+// 通しの試験: 一時ディレクトリに合成のリポジトリ（Go のモジュール・TS・SQL・git）を作り、mamori のコマンドを流す。
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const e2eConfig = `version: 1
+components:
+  - name: engine
+    description: 帳簿の計算。I/O を持たない
+    paths: ["app/engine/**"]
+    design: ["docs/design.md#エンジン"]
+  - name: store
+    paths: ["app/store/**", "db/**"]
+  - name: app
+    paths: ["app/go.mod", "app/main.go"]
+  - name: web-domain
+    paths: ["web/domain/**"]
+  - name: web-ui
+    paths: ["web/ui/**"]
+  - name: docs
+    paths: ["docs/**"]
+owners:
+  generated: ["**/*.gen.go"]
+  exclude: ["README.md"]
+deps:
+  go:
+    dir: app
+    rules:
+      - from: ["ex.com/app/engine/**"]
+        deny: ["database/sql", "net/http"]
+        reason: エンジンは I/O を持たない
+        transitive: true
+      - from: ["ex.com/app/engine/**"]
+        deny: ["ex.com/app/store/**"]
+        reason: 層は下向き
+  ts:
+    rules:
+      - from: ["web/domain/**"]
+        deny: ["react", "web/ui/**"]
+        reason: 決まりの層は画面を知らない
+guards:
+  - name: TestClosedYear
+    package: ex.com/app/engine
+    reason: 締めた年度は変えない
+    component: engine
+  - name: TestBalance
+    reason: 貸借が合う
+    component: engine
+`
+
+var e2eFiles = map[string]string{
+	".mamori.yaml":   e2eConfig,
+	"README.md":      "テスト用の合成のリポジトリ\n",
+	"docs/design.md": "# 設計\n## エンジン\n",
+	"app/go.mod":     "module ex.com/app\n\ngo 1.22\n",
+	"app/main.go":    "package main\n\nimport _ \"ex.com/app/store\"\n\nfunc main() {}\n",
+	"app/engine/engine.go": `package engine
+
+// Balance は貸借の差を返す。
+func Balance(debit, credit int) int { return debit - credit }
+`,
+	"app/engine/engine_test.go": `package engine
+
+import "testing"
+
+func TestClosedYear(t *testing.T) {}
+
+func TestBalance(t *testing.T) {
+	if Balance(1, 1) != 0 {
+		t.Fatal("合わない")
+	}
+}
+`,
+	"app/store/store.go":   "package store\n\nimport \"database/sql\"\n\nvar DB *sql.DB\n",
+	"app/store/api.gen.go": "package store\n",
+	"db/001.sql":           "create table entries (id integer primary key);\n",
+	"web/domain/entry.ts":  "import { z } from \"./schema\";\nexport const x = z;\n",
+	"web/domain/schema.ts": "export const z = 1;\n",
+	"web/ui/button.tsx":    "import React from 'react';\nexport const B = () => null;\n",
+}
+
+type repo struct {
+	t    *testing.T
+	root string
+}
+
+func newRepo(t *testing.T) *repo {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go が無い")
+	}
+	r := &repo{t: t, root: t.TempDir()}
+	r.git("init", "-q", "-b", "develop")
+	r.write("README.md", e2eFiles["README.md"])
+	r.git("add", "-A")
+	r.git("commit", "-q", "-m", "mamori を入れる前")
+	for p, c := range e2eFiles {
+		r.write(p, c)
+	}
+	r.git("add", "-A")
+	r.git("commit", "-q", "-m", "合成のリポジトリ")
+	return r
+}
+
+func (r *repo) write(rel, content string) {
+	r.t.Helper()
+	p := filepath.Join(r.root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		r.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+func (r *repo) git(args ...string) {
+	r.t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = r.root
+	// 手元の git の名義・設定に触れない
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+		"GIT_AUTHOR_NAME=テスト太郎", "GIT_AUTHOR_EMAIL=test@example.invalid",
+		"GIT_COMMITTER_NAME=テスト太郎", "GIT_COMMITTER_EMAIL=test@example.invalid")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		r.t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// reset は作業ツリーをコミットの時点に戻す。
+func (r *repo) reset() {
+	r.git("checkout", "-q", "--", ".")
+	r.git("clean", "-qfd")
+}
+
+// testJSON は合成のモジュールで go test -json を流し、出力のファイルを返す。
+func (r *repo) testJSON() string {
+	r.t.Helper()
+	cmd := exec.Command("go", "test", "-json", "-count=1", "./...")
+	cmd.Dir = filepath.Join(r.root, "app")
+	out, _ := cmd.Output() // 試験が落ちても出力は読む
+	f := filepath.Join(r.t.TempDir(), "test.json")
+	if err := os.WriteFile(f, out, 0o644); err != nil {
+		r.t.Fatal(err)
+	}
+	return f
+}
+
+func (r *repo) run(args ...string) (int, string, string) {
+	r.t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := Run(append(args, "-C", r.root), strings.NewReader(""), &stdout, &stderr)
+	return code, stdout.String(), stderr.String()
+}
+
+func (r *repo) expect(wantCode int, wantOut []string, args ...string) string {
+	r.t.Helper()
+	code, out, errOut := r.run(args...)
+	if code != wantCode {
+		r.t.Fatalf("mamori %v: 終了の番号 %d, want %d\nstdout:\n%s\nstderr:\n%s", args, code, wantCode, out, errOut)
+	}
+	for _, w := range wantOut {
+		if !strings.Contains(out+errOut, w) {
+			r.t.Errorf("mamori %v: 出力に %q が無い\nstdout:\n%s\nstderr:\n%s", args, w, out, errOut)
+		}
+	}
+	return out
+}
+
+func TestE2E(t *testing.T) {
+	r := newRepo(t)
+	r.expect(0, []string{"足した: db/001.sql"}, "pin", "db/001.sql")
+	r.git("add", "-A")
+	r.git("commit", "-q", "-m", "SQL を固定")
+
+	t.Run("今のコードは通る", func(t *testing.T) {
+		r.t = t
+		r.expect(0, []string{"[通る] deps", "[通る] pins", "[通る] guards", "[通る] owners", "結果: 通る"}, "check", "--test-json", r.testJSON())
+	})
+
+	cases := []struct {
+		name   string
+		mutate func()
+		want   []string
+	}{
+		{"エンジンが database/sql を import", func() {
+			r.write("app/engine/io.go", "package engine\n\nimport _ \"database/sql\"\n")
+		}, []string{"[落ちる] deps", "app/engine/io.go", "database/sql を import", "理由: エンジンは I/O を持たない"}},
+		{"エンジンが保存の層を通して間接に database/sql を使う", func() {
+			r.write("app/engine/io.go", "package engine\n\nimport _ \"ex.com/app/store\"\n")
+		}, []string{"ex.com/app/store を import", "理由: 層は下向き", "database/sql を間接に使っている"}},
+		{"決まりの層が画面を相対の import で使う", func() {
+			r.write("web/domain/view.ts", "// import x from 'react'\nimport { B } from \"../ui/button\";\n")
+		}, []string{"web/domain/view.ts:2", "../ui/button を import", "理由: 決まりの層は画面を知らない"}},
+		{"読めないパッケージは黙って通さない", func() {
+			r.write("app/engine/broken.go", "package engine\n\nimport (\n")
+		}, []string{"[落ちる] deps", "パッケージを読めない"}},
+		{"固定した SQL の書き換え", func() {
+			r.write("db/001.sql", "create table entries (id integer primary key, memo text);\n")
+		}, []string{"[落ちる] pins", "db/001.sql: 固定したファイルが書き換わった"}},
+		{"固定した SQL の消し", func() {
+			if err := os.Remove(filepath.Join(r.root, "db/001.sql")); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"db/001.sql: 固定したファイルが消えた"}},
+		{"守りの試験に skip", func() {
+			r.write("app/engine/engine_test.go", strings.Replace(e2eFiles["app/engine/engine_test.go"], "func TestClosedYear(t *testing.T) {}", "func TestClosedYear(t *testing.T) { t.Skip(\"後で\") }", 1))
+		}, []string{"[落ちる] guards", "TestClosedYear: skip された"}},
+		{"守りの試験の名前を変える", func() {
+			r.write("app/engine/engine_test.go", strings.Replace(e2eFiles["app/engine/engine_test.go"], "TestBalance", "TestBalanceRenamed", 1))
+		}, []string{"TestBalance: 流れていない", "理由: 貸借が合う"}},
+		{"持ち主の無いパッケージを足す", func() {
+			r.write("app/util/util.go", "package util\n")
+		}, []string{"[落ちる] owners", "app/util/util.go: どの部品にも属さない"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r.t = t
+			defer r.reset()
+			c.mutate()
+			r.expect(1, append([]string{"結果: 落ちる"}, c.want...), "check", "--test-json", r.testJSON())
+		})
+	}
+
+	t.Run("生成物は持ち主が無くても通る", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("app/other/x.gen.go", "package other\n")
+		r.expect(0, nil, "check", "--only", "owners")
+	})
+
+	t.Run("JSON の出力", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("app/engine/io.go", "package engine\n\nimport _ \"net/http\"\n")
+		out := r.expect(1, nil, "check", "--only", "deps,owners", "--json")
+		var rep checkReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if rep.OK || len(rep.Results) != 2 || rep.Results[0].Check != "deps" || rep.Results[0].Findings[0].Subject != "net/http" {
+			t.Fatalf("%+v", rep)
+		}
+	})
+
+	t.Run("guards は入力が無ければ飛ばし、--strict なら落ちる", func(t *testing.T) {
+		r.t = t
+		r.expect(0, []string{"[飛ばした] guards"}, "check", "--only", "guards")
+		r.expect(1, []string{"[落ちる] guards", "--test-json"}, "check", "--only", "guards", "--strict")
+	})
+
+	t.Run("標準入力の go test -json", func(t *testing.T) {
+		r.t = t
+		var stdout, stderr bytes.Buffer
+		code := Run([]string{"check", "--only", "guards", "--test-json", "-", "-C", r.root}, strings.NewReader("ok\tex.com/app/engine\n"), &stdout, &stderr)
+		if code != 1 || !strings.Contains(stdout.String(), "0 件") {
+			t.Fatalf("%d\n%s%s", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("設定の誤りは 2", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write(".mamori.yaml", strings.Replace(e2eConfig, "reason: 層は下向き", "reason: \"\"", 1))
+		r.expect(2, []string{"設定の誤り", "reason"}, "check")
+		r.write(".mamori.yaml", "version: 1\nunknown_key: 1\n")
+		r.expect(2, []string{"設定の誤り"}, "check")
+		r.write(".mamori/pins.txt", "abc\n")
+		r.write(".mamori.yaml", e2eConfig)
+		r.expect(2, []string{"固定したファイルの表"}, "check", "--only", "pins")
+	})
+
+	t.Run("使い方の誤りは 2", func(t *testing.T) {
+		r.t = t
+		r.expect(2, []string{"--only"}, "check", "--only", "nope")
+		r.expect(2, []string{"--base"}, "diff")
+		r.expect(2, []string{"1 つ"}, "contract")
+		var stdout, stderr bytes.Buffer
+		if code := Run([]string{"nope"}, nil, &stdout, &stderr); code != 2 {
+			t.Fatalf("知らないコマンド: %d", code)
+		}
+	})
+
+	t.Run("書き換えた固定のファイルは pin で上書きできない", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.write("db/001.sql", "drop table entries;\n")
+		r.expect(1, []string{"書き換えは認めない"}, "pin", "db/001.sql")
+	})
+
+	t.Run("表の変更を PR の文に出す", func(t *testing.T) {
+		r.t = t
+		defer r.reset()
+		r.expect(0, []string{"変更なし"}, "diff", "--base", "HEAD")
+		r.write("db/002.sql", "create table b (id integer);\n")
+		r.expect(0, nil, "pin", "db/002.sql")
+		r.write(".mamori.yaml", strings.Replace(strings.Replace(e2eConfig,
+			"  - name: TestBalance\n    reason: 貸借が合う\n    component: engine\n", "", 1),
+			"reason: 層は下向き", "reason: 層は下向き（変えた）", 1))
+		out := r.expect(0, []string{"基点 `HEAD`", "守りを緩めうる変更が 2 件", "| 固定したファイル | 足した | `db/002.sql`", "| 守りの試験 | 消した | `TestBalance`", "| 依存の決まり（Go） | 変えた |"}, "diff", "--base", "HEAD")
+		if strings.Contains(out, "db/001.sql") {
+			t.Errorf("変えていない表が出た:\n%s", out)
+		}
+		var got struct {
+			Changes []struct{ Table, Kind, Key string }
+		}
+		if err := json.Unmarshal([]byte(r.expect(0, nil, "diff", "--base", "HEAD", "--json")), &got); err != nil || len(got.Changes) != 3 {
+			t.Fatalf("%+v %v", got, err)
+		}
+		r.expect(2, []string{"基点"}, "diff", "--base", "no-such-ref")
+	})
+
+	t.Run("基点に設定が無ければ全部が足したになる", func(t *testing.T) {
+		r.t = t
+		r.expect(0, []string{"| 固定したファイル | 足した | `db/001.sql`", "| 持ち主の表（部品） | 足した | `engine`"}, "diff", "--base", "HEAD~2")
+	})
+
+	t.Run("ファイルの決まり", func(t *testing.T) {
+		r.t = t
+		r.expect(0, []string{
+			"## app/engine/engine.go の決まり", "部品: engine（帳簿の計算。I/O を持たない）", "Go のパッケージ: ex.com/app/engine",
+			"使ってはいけない（間接も）: database/sql・net/http — エンジンは I/O を持たない",
+			"TestClosedYear — 締めた年度は変えない", "docs/design.md#エンジン",
+		}, "contract", "app/engine/engine.go")
+		r.expect(0, []string{"これを使ってはいけない所: ex.com/app/engine/** — 層は下向き"}, "contract", "app/store/store.go")
+		r.expect(0, []string{"固定したファイル"}, "contract", "db/001.sql")
+		r.expect(0, []string{"これを使ってはいけない所: web/domain/**"}, "contract", "web/ui/button.tsx")
+		r.expect(0, []string{"部品: なし（持ち主の検査の対象外）"}, "contract", "README.md")
+		var c struct {
+			Components []string
+			Guards     []struct{ Name string }
+			Pinned     bool
+		}
+		if err := json.Unmarshal([]byte(r.expect(0, nil, "contract", "app/engine/engine.go", "--json")), &c); err != nil || len(c.Guards) != 2 || c.Components[0] != "engine" || c.Pinned {
+			t.Fatalf("%+v %v", c, err)
+		}
+	})
+}
